@@ -886,3 +886,41 @@ class TestStatus:
         assert session.queue() == [
             {"video_id": "t1", "title": "Track One", "artists": ["A"], "duration": ""}
         ]
+
+
+class TestClearQueue:
+    def test_clears_manual_and_auto_queue(self, client, session):
+        client.queue = [make_track("t1"), make_track("t2")]
+        session.queue_add(video_id="q1", title="Q1")
+        dropped = session.clear_queue()
+        assert dropped == 3
+        assert session.queue() == []
+        assert client.queue == []
+
+    def test_clears_playlist_loop_snapshot(self, client, session):
+        client._playlist = [make_track("p1"), make_track("p2")]
+        client._playlist_id = "PL"
+        client.queue = [make_track("p2")]
+        session.clear_queue()
+        assert client._playlist == []
+        assert client._playlist_id is None
+        # auto-next after the clear cannot re-queue the playlist
+        assert client.loop_playlist() is False
+
+    def test_clears_downloads_walk(self, client, session, tmp_path):
+        from music_cli.storage.state import DownloadsStore
+
+        client.downloads = DownloadsStore(tmp_path / "downloads.db")
+        client.downloads.record("d1", "First")
+        client.downloads.record("d2", "Second")  # newest-first: d2, d1
+        session.play_download("d2", "Second")
+        assert session.queue() and session._downloads_context is not None
+        dropped = session.clear_queue()
+        assert dropped == 1
+        assert session.queue() == []
+        assert session._downloads_context is None
+        assert session._downloads_pos is None
+
+    def test_returns_zero_when_already_empty(self, session):
+        assert session.clear_queue() == 0
+        assert session.queue() == []

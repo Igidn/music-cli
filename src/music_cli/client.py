@@ -415,6 +415,18 @@ class MusicClient:
             raise
         return stream  # type: ignore[return-value]
 
+    def clear_queue(self) -> int:
+        """Drop the up-next queue and the playlist loop snapshot.
+
+        The snapshot is cleared too, so auto-next cannot re-queue the
+        playlist on track end. Returns the number of queued tracks dropped.
+        """
+        dropped = len(self.queue)
+        self.queue = []
+        self._playlist = []
+        self._playlist_id = None
+        return dropped
+
     def loop_playlist(self) -> bool:
         """Re-queue the active playlist when auto-next exhausts it.
 

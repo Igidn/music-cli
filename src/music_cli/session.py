@@ -514,6 +514,20 @@ class PlaybackSession:
             "queue": self.queue(),
         }
 
+    def clear_queue(self) -> int:
+        """Drop every queued track, keeping playback going.
+
+        Clears the manual queue, the auto queue (and its playlist loop
+        snapshot), and any active Downloads walk, so no remainder is played.
+        Returns the number of tracks dropped.
+        """
+        dropped = len(self.queue())
+        self.client.clear_queue()
+        self._next_queue = []
+        self._downloads_context = None
+        self._downloads_pos = None
+        return dropped
+
     def queue(self) -> list[dict]:
         """The Up-Next view: manual queue first, then the auto queue."""
         if self._downloads_context:

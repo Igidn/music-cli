@@ -45,6 +45,7 @@ COMMANDS = (
     "status",
     "queue",
     "queue_add",
+    "queue_clear",
     "stop",
     "quit",
     "playlist_track_removed",

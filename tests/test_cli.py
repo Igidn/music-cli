@@ -187,6 +187,15 @@ class TestArgParsing:
         assert args.query == []
         assert args.video_id == "vid"
 
+    def test_queue_clear_grammar(self):
+        args = parse("queue", "clear")
+        assert args.queue_command == "clear"
+
+    def test_queue_clear_json_grammar(self):
+        args = parse("queue", "clear", "--json")
+        assert args.queue_command == "clear"
+        assert args.json is True
+
 
 class TestDaemonCommands:
     def test_play_with_video_id_and_loop(self, daemon, capsys):
@@ -274,6 +283,26 @@ class TestDaemonCommands:
         assert cli.run(parse("queue", "add")) == 2
         assert daemon.requests == []
         assert "not both" in capsys.readouterr().err
+
+    def test_queue_clear(self, daemon, capsys):
+        daemon.data = {"cleared": 3}
+        assert cli.run(parse("queue", "clear")) == 0
+        assert daemon.requests == [{"cmd": "queue_clear"}]
+        assert "3 tracks" in capsys.readouterr().out
+
+    def test_queue_clear_one_track(self, daemon, capsys):
+        daemon.data = {"cleared": 1}
+        assert cli.run(parse("queue", "clear")) == 0
+        assert "1 track dropped" in capsys.readouterr().out
+
+    def test_queue_clear_json(self, daemon, capsys):
+        daemon.data = {"cleared": 2}
+        assert cli.run(parse("queue", "clear", "--json")) == 0
+        assert json.loads(capsys.readouterr().out) == {"cleared": 2}
+
+    def test_queue_clear_failure_is_reported(self, daemon):
+        daemon.ok = False
+        assert cli.run(parse("queue", "clear")) == 1
 
     def test_queue_still_lists(self, daemon, capsys):
         """The add subcommand must not break the bare listing command."""
