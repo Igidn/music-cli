@@ -333,13 +333,23 @@ class MusicClient:
             time.sleep(0.2)
         return False
 
-    def load_queue(self, video_id: str, *, radio: bool = False) -> list[PlaylistTrack]:
+    def load_queue(
+        self,
+        video_id: str,
+        *,
+        radio: bool = False,
+        is_stale: Callable[[], bool] | None = None,
+    ) -> list[PlaylistTrack]:
         """Fetch the watch playlist for ``video_id`` and keep the up-next tracks.
 
         The watch playlist starts with the current video; it is dropped so the
-        queue only holds tracks that come after it.
+        queue only holds tracks that come after it. ``is_stale`` lets a caller
+        discard the result when the queue changed while the fetch was in flight
+        (a ``queue clear`` landed mid-fetch); a stale fetch assigns nothing.
         """
         tracks = self.watch.get(video_id, radio=radio)
+        if is_stale is not None and is_stale():
+            return []
         self._playlist = []
         self._playlist_id = None
         self.queue = [track for track in tracks if track.video_id != video_id]
@@ -415,17 +425,15 @@ class MusicClient:
             raise
         return stream  # type: ignore[return-value]
 
-    def clear_queue(self) -> int:
+    def clear_queue(self) -> None:
         """Drop the up-next queue and the playlist loop snapshot.
 
         The snapshot is cleared too, so auto-next cannot re-queue the
-        playlist on track end. Returns the number of queued tracks dropped.
+        playlist on track end.
         """
-        dropped = len(self.queue)
         self.queue = []
         self._playlist = []
         self._playlist_id = None
-        return dropped
 
     def loop_playlist(self) -> bool:
         """Re-queue the active playlist when auto-next exhausts it.

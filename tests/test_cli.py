@@ -304,6 +304,16 @@ class TestDaemonCommands:
         daemon.ok = False
         assert cli.run(parse("queue", "clear")) == 1
 
+    def test_queue_clear_reports_auto_next_off(self, daemon, capsys):
+        daemon.data = {"cleared": 0}
+        assert cli.run(parse("queue", "clear")) == 0
+        assert "Auto-next off" in capsys.readouterr().out
+
+    def test_queue_clear_missing_count_defaults_to_zero(self, daemon, capsys):
+        daemon.data = {}
+        assert cli.run(parse("queue", "clear")) == 0
+        assert "0 tracks" in capsys.readouterr().out
+
     def test_queue_still_lists(self, daemon, capsys):
         """The add subcommand must not break the bare listing command."""
         daemon.data = [STATUS["queue"][0]]

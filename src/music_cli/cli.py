@@ -507,6 +507,7 @@ def _cmd_queue_add(args: argparse.Namespace) -> int:
 
 
 def _cmd_queue_clear(args: argparse.Namespace) -> int:
+    """Empty the up-next queue; the current track keeps playing."""
     data = _send(args, {"cmd": "queue_clear"})
     if data is None:
         return 1
@@ -515,6 +516,7 @@ def _cmd_queue_clear(args: argparse.Namespace) -> int:
         _print_json({"cleared": cleared})
         return 0
     _console.print(f"Queue cleared — {cleared} track{'s' if cleared != 1 else ''} dropped")
+    _console.print("Auto-next off — nothing plays after this track", style="dim")
     return 0
 
 

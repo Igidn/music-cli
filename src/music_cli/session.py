@@ -10,6 +10,7 @@ follows the player around.
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 
 from .client import MusicClient
 from .core.errors import PlayerError
@@ -28,10 +29,14 @@ from .yt.extract import PlaylistTrack, StreamInfo
 _ON_OFF = ("on", "off", "toggle")
 
 
-def _load_up_next_safe(client: MusicClient, video_id: str) -> None:
+def _load_up_next_safe(
+    client: MusicClient,
+    video_id: str,
+    is_stale: Callable[[], bool] | None = None,
+) -> None:
     """Thread body for the up-next refresh; failures just leave it empty."""
     try:
-        client.load_queue(video_id)
+        client.load_queue(video_id, is_stale=is_stale)
     except PlayerError:
         pass
 
@@ -68,6 +73,9 @@ class PlaybackSession:
         # the front so the last added plays first, popped before the auto
         # queue; the watch-playlist refreshes never touch this list.
         self._next_queue: list[PlaylistTrack] = []
+        # Bumped by :meth:`clear_queue` so an up-next fetch that was already
+        # in flight when the queue was cleared cannot re-assign it.
+        self._queue_generation = 0
         # Saved settings always win over the player's construction defaults.
         player = client.player
         player.volume = self._settings.get_int(SETTING_VOLUME, player.volume)
@@ -120,6 +128,11 @@ class PlaybackSession:
         self._downloads_context = (
             self.client.downloads.recent() if request.get("from_downloads") else None
         )
+        if self._downloads_context is not None:
+            # The downloads walk owns the up-next view; drop any stale
+            # playlist remainder so it cannot sit hidden and be discarded
+            # later without being counted.
+            self.client.clear_queue()
         if target == "video_id":
             return self.client.prepare_playable(request["video_id"], progress=progress)
         if target == "query":
@@ -162,6 +175,11 @@ class PlaybackSession:
         self._downloads_context = (
             self.client.downloads.recent() if from_download else None
         )
+        if from_download:
+            # The downloads walk owns the up-next view; drop any stale
+            # playlist remainder so it cannot sit hidden and be discarded
+            # later without being counted.
+            self.client.clear_queue()
         stream = self.client.play_video(video_id, title)
         if from_download:
             # The downloads walk is driven by the snapshot alone: a watch
@@ -344,10 +362,18 @@ class PlaybackSession:
         single event loop would stall every other request (a cached play, status,
         next) behind it for the whole fetch. Spawn it instead, exactly like
         :meth:`_prefetch_next`; a fetch failure just leaves the queue empty.
+
+        The fetch carries the queue generation it started under, so a clear that
+        lands mid-fetch makes the result stale and it is discarded.
         """
+        generation = self._queue_generation
+
+        def is_stale() -> bool:
+            return self._queue_generation != generation
+
         threading.Thread(
             target=_load_up_next_safe,
-            args=(self.client, video_id),
+            args=(self.client, video_id, is_stale),
             daemon=True,
             name="up-next",
         ).start()
@@ -515,13 +541,17 @@ class PlaybackSession:
         }
 
     def clear_queue(self) -> int:
-        """Drop every queued track, keeping playback going.
+        """Drop every queued track and turn auto-next off.
 
         Clears the manual queue, the auto queue (and its playlist loop
-        snapshot), and any active Downloads walk, so no remainder is played.
-        Returns the number of tracks dropped.
+        snapshot), and any active Downloads walk, then disables auto-next so
+        nothing plays after the current track. The setting is persisted, so it
+        stays off across restarts until the user turns it back on. Returns the
+        number of tracks dropped.
         """
         dropped = len(self.queue())
+        self._queue_generation += 1
+        self.set_auto_next("off")
         self.client.clear_queue()
         self._next_queue = []
         self._downloads_context = None
