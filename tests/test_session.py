@@ -41,6 +41,30 @@ def make_track(video_id="t1", title="Track One", artists=("Artist A",)):
     return PlaylistTrack(video_id=video_id, title=title, artists=list(artists))
 
 
+class _NoThread:
+    """Thread stand-in that records its target instead of running it."""
+
+    def __init__(self, target, args=(), daemon=None, name=None):
+        self.target = target
+        self.args = args
+
+    def start(self):
+        pass
+
+
+def _no_threads(monkeypatch) -> list[_NoThread]:
+    """Patch session threads to record-only; returns the created stand-ins."""
+    created: list[_NoThread] = []
+
+    def factory(target, args=(), daemon=None, name=None):
+        thread = _NoThread(target, args)
+        created.append(thread)
+        return thread
+
+    monkeypatch.setattr("music_cli.session.threading.Thread", factory)
+    return created
+
+
 class FakeExtractor:
     def __init__(self):
         self.resolved = []
@@ -886,3 +910,102 @@ class TestStatus:
         assert session.queue() == [
             {"video_id": "t1", "title": "Track One", "artists": ["A"], "duration": ""}
         ]
+
+
+class TestClearQueue:
+    def test_clears_manual_and_auto_queue(self, client, session):
+        client.queue = [make_track("t1"), make_track("t2")]
+        session.queue_add(video_id="q1", title="Q1")
+        dropped = session.clear_queue()
+        assert dropped == 3
+        assert session.queue() == []
+        assert client.queue == []
+
+    def test_clears_playlist_loop_snapshot(self, client, session):
+        client._playlist = [make_track("p1"), make_track("p2")]
+        client._playlist_id = "PL"
+        client.queue = [make_track("p2")]
+        session.clear_queue()
+        assert client._playlist == []
+        assert client._playlist_id is None
+        # auto-next after the clear cannot re-queue the playlist
+        assert client.loop_playlist() is False
+
+    def test_clears_downloads_walk(self, client, session, tmp_path):
+        from music_cli.storage.state import DownloadsStore
+
+        client.downloads = DownloadsStore(tmp_path / "downloads.db")
+        client.downloads.record("d1", "First")
+        client.downloads.record("d2", "Second")  # newest-first: d2, d1
+        session.play_download("d2", "Second")
+        assert session.queue() and session._downloads_context is not None
+        dropped = session.clear_queue()
+        assert dropped == 1
+        assert session.queue() == []
+        assert session._downloads_context is None
+        assert session._downloads_pos is None
+
+    def test_returns_zero_when_already_empty(self, session):
+        assert session.clear_queue() == 0
+        assert session.queue() == []
+
+    def test_turns_auto_next_off_and_persists_it(self, client, session, settings):
+        session.clear_queue()
+        assert session.auto_next is False
+        assert settings.get_bool(SETTING_AUTO_NEXT, True) is False
+        # a fresh session over the same store starts with auto-next off
+        assert PlaybackSession(client, settings_store=settings).auto_next is False
+
+    def test_nothing_plays_after_the_current_track(self, client, session, monkeypatch):
+        _no_threads(monkeypatch)
+        client.watch = FakeWatch(radio_tracks=[make_track("r1")])
+        session.clear_queue()
+        session.on_track_end()
+        assert client.queue == []
+        assert client.watch.calls == []
+
+    def test_explicit_play_does_not_re_enable_auto_next(
+        self, client, session, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        client.watch = FakeWatch(radio_tracks=[make_track("r1")])
+        session.clear_queue()
+        session.play_video("v2", "Title")
+        assert session.auto_next is False
+        session.on_track_end()
+        assert client.watch.calls == []
+
+    def test_auto_next_on_restores_the_refill(self, client, session):
+        client.watch = FakeWatch(radio_tracks=[make_track("r1")])
+        session.clear_queue()
+        session.set_auto_next("on")
+        session.last_video_id = "v1"
+        assert session.next_track() is not None
+        assert client.watch.calls == [("v1", True)]
+
+    def test_stale_up_next_fetch_does_not_resurrect_the_queue(
+        self, client, session, monkeypatch
+    ):
+        threads = _no_threads(monkeypatch)
+        client.watch = FakeWatch([make_track("v1"), make_track("t1")])
+        session.play_video("v1", "Title")
+        session.clear_queue()
+        threads[0].target(*threads[0].args)  # the fetch lands after the clear
+        assert client.queue == []
+        assert client._playlist == []
+
+    def test_download_play_drops_stale_auto_queue(self, client, session, tmp_path):
+        from music_cli.storage.state import DownloadsStore
+
+        client.downloads = DownloadsStore(tmp_path / "downloads.db")
+        client.downloads.record("d1", "First")
+        client.downloads.record("d2", "Second")  # newest-first: d2, d1
+        client.library = FakeLibrary(
+            [make_track("p1"), make_track("p2"), make_track("p3")]
+        )
+        session.play_playlist("PL")
+        assert len(client.queue) == 2
+        session.play_download("d2", "Second")
+        assert client.queue == []  # stale playlist remainder dropped up front
+        assert client._playlist == []
+        assert session.clear_queue() == 1  # only the remaining download

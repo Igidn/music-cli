@@ -151,6 +151,12 @@ class FakeSession:
     def queue(self):
         return self._queue
 
+    def clear_queue(self):
+        self._record("clear_queue")
+        dropped = len(self._queue)
+        self._queue = []
+        return dropped
+
     def close(self):
         self._record("close")
 
@@ -512,6 +518,19 @@ def test_queue_passthrough(session):
     response = handle_request(session, {"cmd": "queue"})
     assert response["ok"] is True
     assert response["data"] is session._queue
+
+
+def test_queue_clear_dispatch(session):
+    response = handle_request(session, {"cmd": "queue_clear"})
+    assert response == {"ok": True, "data": {"cleared": 2}}
+    assert session.names() == ["clear_queue"]
+
+
+def test_queue_clear_reports_session_errors(session):
+    session.fail_with = PlayerError("nope")
+    response = handle_request(session, {"cmd": "queue_clear"})
+    assert response["ok"] is False
+    assert "nope" in response["error"]
 
 
 def test_stop_keeps_daemon_alive_and_returns_status(session):

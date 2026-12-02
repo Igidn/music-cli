@@ -105,7 +105,7 @@ def register_subcommands(subparsers: argparse._SubParsersAction) -> None:
         state_parser.add_argument("state", choices=STATES, nargs="?", default="toggle")
 
     _add_json(subparsers.add_parser("status", help="show what is playing"))
-    queue = subparsers.add_parser("queue", help="show the up-next queue, or add to it")
+    queue = subparsers.add_parser("queue", help="show the up-next queue, add to it, or clear it")
     _add_json(queue)
     queue_commands = queue.add_subparsers(dest="queue_command")
     queue_add = queue_commands.add_parser("add", help="queue a track to play next")
@@ -116,6 +116,10 @@ def register_subcommands(subparsers: argparse._SubParsersAction) -> None:
         "--video-id", metavar="ID", help="video id of the track to queue"
     )
     _add_json(queue_add)
+    queue_clear = queue_commands.add_parser(
+        "clear", help="clear the up-next queue"
+    )
+    _add_json(queue_clear)
 
     search = subparsers.add_parser("search", help="search YouTube Music")
     search.add_argument("query", nargs="+", help="search terms")
@@ -453,6 +457,8 @@ def _cmd_queue(args: argparse.Namespace) -> int:
     _ensure_daemon(args)
     if getattr(args, "queue_command", None) == "add":
         return _cmd_queue_add(args)
+    if getattr(args, "queue_command", None) == "clear":
+        return _cmd_queue_clear(args)
     tracks = _send(args, {"cmd": "queue"})
     if tracks is None:
         return 1
@@ -497,6 +503,20 @@ def _cmd_queue_add(args: argparse.Namespace) -> int:
     if artists:
         line.append(f" — {artists}", style="dim")
     _console.print(line)
+    return 0
+
+
+def _cmd_queue_clear(args: argparse.Namespace) -> int:
+    """Empty the up-next queue; the current track keeps playing."""
+    data = _send(args, {"cmd": "queue_clear"})
+    if data is None:
+        return 1
+    cleared = (data or {}).get("cleared", 0)
+    if args.json:
+        _print_json({"cleared": cleared})
+        return 0
+    _console.print(f"Queue cleared — {cleared} track{'s' if cleared != 1 else ''} dropped")
+    _console.print("Auto-next off — nothing plays after this track", style="dim")
     return 0
 
 

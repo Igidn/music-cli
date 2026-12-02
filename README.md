@@ -56,6 +56,7 @@ music-cli login
 | `mute on` / `loop on` / `auto-next on` | Toggle settings |
 | `status` / `queue` | Current track and up-next list |
 | `queue add <query>` / `queue add --video-id <id>` | Queue a track to play next |
+| `queue clear` | Clear the up-next queue and turn auto-next off |
 | `search "..."` | Search YouTube Music |
 | `playlists list` / `playlists play <id>` | List and play playlists |
 | `playlists downloaded` | List offline downloads |

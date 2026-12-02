@@ -116,6 +116,8 @@ def _dispatch(session: PlaybackSession, request: dict, rpc: Any = None) -> dict:
                 query=request.get("query", ""),
             ),
         }
+    elif cmd == "queue_clear":
+        return {"ok": True, "data": {"cleared": session.clear_queue()}}
     elif cmd == "stop":
         session.stop()
         return {"ok": True, "data": session.status()}
