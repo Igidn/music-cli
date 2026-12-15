@@ -912,9 +912,13 @@ class TestAutoNextV2Commands:
         monkeypatch.setattr(
             cli,
             "_reload_auto_next_v2",
-            lambda: {"enabled": True, "model_ready": True, "indexed": 0},
+            lambda: {
+                "enabled": True,
+                "model_ready": True,
+                "indexed": 0,
+                "auto_next": False,
+            },
         )
-        monkeypatch.setattr(cli, "_auto_next_v2_backfill", lambda: 0)
 
     def test_grammar(self):
         assert parse("auto-next-v2", "enable").auto_next_v2_command == "enable"
@@ -942,7 +946,22 @@ class TestAutoNextV2Commands:
         assert cli.run(parse("auto-next-v2", "enable", "--yes")) == 0
         assert downloads == [True]
         assert self.enabled() is True
-        assert "Auto-next v2 on" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "Auto-next v2 on" in out
+        assert "cached tracks are being indexed in the background" in out
+
+    def test_enable_without_daemon_says_background_on_next_start(
+        self, monkeypatch, capsys
+    ):
+        downloads = []
+        self.patch_enable_seams(monkeypatch, downloads)
+        monkeypatch.setattr(cli, "_reload_auto_next_v2", lambda: None)
+        assert cli.run(parse("auto-next-v2", "enable", "--yes")) == 0
+        assert downloads == [True]
+        assert self.enabled() is True
+        out = " ".join(capsys.readouterr().out.split())  # rich wraps long lines
+        assert "it will apply when the player next starts" in out
+        assert "cached tracks will be indexed in the background" in out
 
     def test_enable_missing_extras_hints_and_downloads_nothing(
         self, monkeypatch, capsys
@@ -1023,6 +1042,7 @@ class TestAutoNextV2Commands:
         assert "deleted" in capsys.readouterr().out
 
     def test_status_json(self, monkeypatch, capsys):
+        from music_cli.auto_next_v2.model import MODEL_KEY
         from music_cli.auto_next_v2.store import AutoNextV2Store
 
         monkeypatch.setattr(
@@ -1030,7 +1050,9 @@ class TestAutoNextV2Commands:
         )
         self.seed_enabled(True)
         store = AutoNextV2Store()
-        store.upsert_embedding("v1", "fake", [1.0])
+        store.upsert_embedding("v1", MODEL_KEY, [1.0])
+        # Embeddings under an old/different model key do not count.
+        store.upsert_embedding("v-old", "fake", [1.0])
         store.record_feedback("v1", "like")
         store.record_feedback("v2", "dislike")
         store.close()

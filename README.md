@@ -89,8 +89,12 @@ music-cli login
 
 Auto-next v2 reranks the current YouTube queue (plus tracks you liked) by
 comparing audio embeddings (LAION-CLAP), steered by your likes, dislikes,
-skips and completions; until queue tracks are embedded it simply plays in
-YouTube order. It is **off by default and costs nothing until enabled**:
+skips and completions. Ranking is restricted to the current track's
+embedding-space genre neighbourhood — including liked-track injection — and
+early skips decay with a 7-day half-life. Until queue tracks are embedded it
+simply plays in YouTube order. Explicit likes/dislikes/clears are recorded
+even while v2 is off; implicit skips/completions are not logged while it is
+off. It is **off by default and costs nothing until enabled**:
 
 ```sh
 uv tool install 'music-cli[auto-next-v2]'   # optional ML dependencies (several GB)
@@ -100,12 +104,13 @@ music-cli auto-next-v2 disable              # stop immediately; keeps model/data
 music-cli auto-next-v2 disable --purge      # also deletes model, embeddings, feedback
 ```
 
-Enable-time compute warning: besides the ~600 MB model download (and the
-multi-GB `[auto-next-v2]` dependencies), the loaded model holds RAM in the daemon
-and every newly played track costs a background embedding pass — real CPU
-(or GPU) time, heat and battery while enabled. Embeddings and feedback
-never leave your machine; the only network call is the one-time model
-download from Hugging Face.
+Enable-time compute warning: besides the one-time ~600 MB model download from
+Hugging Face (and the multi-GB `[auto-next-v2]` dependencies), while enabled
+auto-next v2 also downloads upcoming YouTube queue tracks into the local
+audio cache and embeds them in the background — network, disk, CPU (or GPU)
+time, RAM held by the loaded model, heat and battery, for cached-track
+indexing and every newly played track. Embeddings and feedback stay local
+on your machine.
 
 ## License
 

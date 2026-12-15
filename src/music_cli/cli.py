@@ -1130,11 +1130,13 @@ def _cmd_auto_next_v2(args: argparse.Namespace) -> int:
 
 
 def _auto_next_v2_enable(args: argparse.Namespace) -> int:
-    """Warn + confirm, download the model, flip the setting, backfill.
+    """Warn + confirm, download the model, flip the setting, reload the daemon.
 
     Order matters (spec decision 1): the optional deps are checked and the
     compute warning confirmed *before* anything is downloaded or flipped,
-    and the setting only flips after a successful download.
+    and the setting only flips after a successful download. Indexing of
+    cached tracks then happens in the daemon's background backfill worker,
+    never synchronously here.
     """
     from .auto_next_v2 import model as auto_next_v2_model
 
@@ -1148,12 +1150,14 @@ def _auto_next_v2_enable(args: argparse.Namespace) -> int:
         return 1
     if not args.yes:
         _console.print(
-            "Auto-next v2 downloads an embedding model (~600 MB) plus several "
-            "GB of optional ML dependencies (the auto-next-v2 extra). While it "
-            "is enabled, embedding runs neural-network inference in the "
-            "background — CPU (or GPU if available) time, RAM held by the "
-            "loaded model, heat and battery drain — for the initial "
-            "backfill and for every newly played track.",
+            "Auto-next v2 downloads an embedding model (~600 MB from Hugging "
+            "Face) plus several GB of optional ML dependencies (the "
+            "auto-next-v2 extra). While it is enabled, it also downloads "
+            "upcoming YouTube queue tracks into the local audio cache and "
+            "embeds them in the background — network, disk, CPU (or GPU) "
+            "time, RAM held by the loaded model, heat and battery drain — "
+            "for the initial cached-track indexing and for every newly "
+            "played track. Embeddings and feedback stay on this machine.",
             style="yellow",
         )
         if not _confirm("Enable auto-next-v2? [y/N] "):
@@ -1171,45 +1175,15 @@ def _auto_next_v2_enable(args: argparse.Namespace) -> int:
         store.close()
     data = _reload_auto_next_v2()
     if data is None:
-        _console.print("Auto-next v2 on — it will apply when the player next starts")
-    else:
-        _console.print("Auto-next v2 on")
-    _auto_next_v2_backfill()
-    return 0
-
-
-def _auto_next_v2_backfill() -> int:
-    """Embed every cached track that has no embedding yet, with progress.
-
-    Re-checks the enabled setting between tracks so ``auto-next-v2 disable``
-    stops the pass. Returns how many tracks were newly embedded.
-    """
-    from .auto_next_v2.engine import backfill_embeddings
-    from .auto_next_v2.model import ClapEmbedder
-    from .auto_next_v2.store import AutoNextV2Store
-    from .storage.cache import AudioCache
-
-    cache = AudioCache()
-    store = AutoNextV2Store()
-    settings = SettingsStore()
-    try:
-
-        def on_progress(done: int, total: int, video_id: str) -> None:
-            _console.print(f"Embedding {done}/{total} ({video_id})…", style="dim")
-
-        embedded = backfill_embeddings(
-            cache.iter_cached(),
-            store,
-            ClapEmbedder(),
-            is_enabled=lambda: settings.get_bool(SETTING_AUTO_NEXT_V2, False),
-            on_progress=on_progress,
+        _console.print(
+            "Auto-next v2 on — it will apply when the player next starts; "
+            "cached tracks will be indexed in the background"
         )
-    finally:
-        cache.close()
-        store.close()
-        settings.close()
-    _console.print(f"Auto-next v2 indexed {embedded} cached track(s)")
-    return embedded
+    else:
+        _console.print(
+            "Auto-next v2 on — cached tracks are being indexed in the background"
+        )
+    return 0
 
 
 def _auto_next_v2_disable(args: argparse.Namespace) -> int:
@@ -1248,7 +1222,7 @@ def _auto_next_v2_disable(args: argparse.Namespace) -> int:
 
 
 def _auto_next_v2_status(args: argparse.Namespace) -> int:
-    from .auto_next_v2.model import model_is_downloaded
+    from .auto_next_v2.model import MODEL_KEY, model_is_downloaded
     from .auto_next_v2.store import AutoNextV2Store
 
     settings = SettingsStore()
@@ -1258,7 +1232,7 @@ def _auto_next_v2_status(args: argparse.Namespace) -> int:
         settings.close()
     store = AutoNextV2Store()
     try:
-        indexed = store.embedding_count()
+        indexed = store.embedding_count(MODEL_KEY)
         counts = store.rating_counts()
     finally:
         store.close()

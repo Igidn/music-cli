@@ -164,7 +164,14 @@ class FakeSession:
 
     def reload_auto_next_v2(self):
         self._record("reload_auto_next_v2")
-        return {"enabled": self.auto_next_v2, "model_ready": True, "indexed": 3}
+        if self.auto_next_v2:
+            self.auto_next = False
+        return {
+            "enabled": self.auto_next_v2,
+            "model_ready": True,
+            "indexed": 3,
+            "auto_next": self.auto_next,
+        }
 
     def status(self):
         return self._status
@@ -317,7 +324,12 @@ def test_auto_next_v2_reload_dispatch(session):
     response = handle_request(session, {"cmd": "auto_next_v2_reload"})
     assert response == {
         "ok": True,
-        "data": {"enabled": True, "model_ready": True, "indexed": 3},
+        "data": {
+            "enabled": True,
+            "model_ready": True,
+            "indexed": 3,
+            "auto_next": False,
+        },
     }
     assert session.names() == ["reload_auto_next_v2"]
 
