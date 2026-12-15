@@ -339,14 +339,20 @@ def _track_line(data: dict[str, Any]) -> Text | str:
 def _settings_line(data: dict[str, Any]) -> str:
     queue = data.get("queue")
     queued = len(queue) if isinstance(queue, list) else queue or 0
+    # Auto-next-v2 replaces classic auto-next in the human status line:
+    # showing both ("auto-next on · auto-next-v2 on") is confusing and takes
+    # space. The classic segment is only shown when v2 is off; the JSON
+    # status still carries both fields untouched.
+    if data.get("auto_next_v2"):
+        auto_next_segment = "auto-next-v2 on"
+    else:
+        auto_next_segment = f"auto-next {_onoff(data.get('auto_next'))}"
     line = (
         f"volume {data.get('volume', '?')}"
         f" · muted {_onoff(data.get('muted'))}"
         f" · loop {_onoff(data.get('loop'))}"
-        f" · auto-next {_onoff(data.get('auto_next'))}"
+        f" · {auto_next_segment}"
     )
-    if data.get("auto_next_v2"):
-        line += " · auto-next-v2 on"
     return f"{line} · {queued} queued"
 
 

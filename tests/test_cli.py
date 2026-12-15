@@ -1076,4 +1076,16 @@ class TestAutoNextV2Commands:
             "queue": [],
         }
         assert "auto-next-v2" not in cli._settings_line(base)
-        assert "auto-next-v2 on" in cli._settings_line({**base, "auto_next_v2": True})
+        assert "auto-next on" in cli._settings_line(base)
+        v2_line = cli._settings_line({**base, "auto_next_v2": True})
+        assert "auto-next-v2 on" in v2_line
+        # v2 replaces classic in the human line: never both at once.
+        assert "auto-next on" not in v2_line
+        assert v2_line.count("auto-next") == 1
+        # ...even when the classic switch underneath is off (v2 alone
+        # still auto-advances, so the line must not claim auto-next off).
+        v2_only_line = cli._settings_line(
+            {**base, "auto_next": False, "auto_next_v2": True}
+        )
+        assert "auto-next-v2 on" in v2_only_line
+        assert "auto-next off" not in v2_only_line

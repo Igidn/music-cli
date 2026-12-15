@@ -198,6 +198,23 @@ class PlaybackSession:
         self._settings.set(SETTING_AUTO_NEXT_V2, value)
 
     @property
+    def _should_auto_advance(self) -> bool:
+        """Whether a natural track end should move on to the next track.
+
+        Auto-next-v2 is a *replacement* auto-next mode, not an add-on that
+        only reshapes manual skips: with it enabled, playback progresses on
+        its own (reranking the queue, falling back to the classic queue
+        order when no candidate is embedded yet) even if the classic
+        auto-next switch is off — e.g. it was turned off earlier, or by
+        ``queue clear``, and auto-next-v2 was enabled afterwards. Gating
+        track-end solely on the classic switch left a v2-enabled session
+        with a ranked queue sitting idle at the end of every track.
+        ``queue clear`` turns both switches off, so its "nothing plays
+        after the current track" guarantee still holds.
+        """
+        return self.auto_next or self._auto_next_v2_enabled
+
+    @property
     def auto_next_v2_store(self) -> AutoNextV2Store:
         """The feedback/embedding store (also used while auto-next-v2 is off)."""
         return self._auto_next_v2_store
@@ -743,7 +760,8 @@ class PlaybackSession:
         """Download the next up-next track ahead of auto-advance, if used.
 
         Only the immediate N+1 track is fetched, never the whole queue, and
-        only while auto-next is on. When the auto-next-v2 gate is open and auto-next-v2
+        only while auto-advance is on (classic auto-next or auto-next-v2).
+        When the auto-next-v2 gate is open and auto-next-v2
         picks exist that is the auto-next-v2 top pick (what will actually play),
         not blindly ``queue[0]``; otherwise ``queue[0]`` as before. Runs in
         a background thread so the download never blocks playback.
@@ -751,7 +769,7 @@ class PlaybackSession:
         """
         # Loop mode replays the current track on end; it never advances to
         # the next track, so a speculative download there would be wasted.
-        if not self.auto_next or self.client.loop:
+        if not self._should_auto_advance or self.client.loop:
             return
         if self._next_queue:
             target = self._next_queue[0].video_id
@@ -798,7 +816,7 @@ class PlaybackSession:
     def on_track_end(self) -> None:
         self._log_listening_outcome("natural")
         self.client.current = None
-        if self.auto_next:
+        if self._should_auto_advance:
             self.next_track(reason="natural")
 
     def next_track(self, reason: str = "manual") -> PlaylistTrack | None:
@@ -1288,13 +1306,18 @@ class PlaybackSession:
 
         Clears the manual queue, the auto queue (and its playlist loop
         snapshot), and any active Downloads walk, then disables auto-next so
-        nothing plays after the current track. The setting is persisted, so it
-        stays off across restarts until the user turns it back on. Returns the
-        number of tracks dropped.
+        nothing plays after the current track. Both auto-advance switches are
+        turned off — classic auto-next and auto-next-v2 (which also
+        auto-advances, see :attr:`_should_auto_advance`) — otherwise a
+        v2-enabled session would rerank/refill and play something anyway.
+        The settings are persisted, so they stay off across restarts until
+        the user turns them back on. Returns the number of tracks dropped.
         """
         dropped = len(self.queue())
         self._queue_generation += 1
         self.set_auto_next("off")
+        if self._auto_next_v2_enabled:
+            self.set_auto_next_v2("off")
         self.client.clear_queue()
         self._next_queue = []
         self._downloads_context = None

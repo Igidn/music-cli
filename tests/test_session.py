@@ -1204,6 +1204,51 @@ class TestAutoNextV2:
         assert client.watch.calls == []  # radio refill never consulted
         assert [t.video_id for t in client.queue] == ["bad"]  # played entry popped
 
+    def test_natural_end_advances_with_only_auto_next_v2_on(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        """Regression: v2 replaces classic auto-next, so a natural track end
+        must advance (to the reranked pick) even when the classic switch was
+        turned off earlier — the gate used to check the classic switch only,
+        leaving a v2-enabled session idle at the end of every track."""
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.set_auto_next("off")
+        session.play_video("cur", "Current")
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {"cur": (1.0, 0.0), "good": (0.9, 0.1), "bad": (0.0, 1.0)},
+        )
+        client.queue = [make_track("bad"), make_track("good")]
+        session.on_track_end()  # natural end: no manual skip involved
+        assert client.current.video_id == "good"
+        kinds = [e.kind for e in session.auto_next_v2_store.feedback_events("cur")]
+        assert kinds == ["complete"]
+
+    def test_clear_queue_turns_off_auto_next_v2_too(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        """``queue clear`` promises nothing plays after the current track, so
+        it must disable v2 auto-advance as well — otherwise the cleared
+        session would still rerank/refill and play on at track end."""
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        client.queue = [make_track("t1")]
+        played_before = list(client.player.played)
+        session.clear_queue()
+        assert session.auto_next is False
+        assert session.auto_next_v2 is False
+        assert settings.get_bool("auto_next_v2_enabled", True) is False
+        client.queue = [make_track("t1")]  # even a refilled queue must not play
+        session.on_track_end()
+        assert client.current is None
+        assert client.player.played == played_before
+
     def test_local_track_outside_queue_and_not_liked_is_not_picked(
         self, client, history, settings, tmp_path, monkeypatch
     ):
@@ -1694,6 +1739,26 @@ class TestAutoNextV2:
         session, _engine, _embedder = make_auto_next_v2_session(
             client, history, settings, tmp_path
         )
+        session.play_video("cur", "Current")
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {"cur": (1.0, 0.0), "good": (0.9, 0.1), "bad": (0.0, 1.0)},
+        )
+        client.queue = [make_track("bad"), make_track("good")]
+        threads.clear()
+        session._prefetch_next()
+        assert [thread.args for thread in threads] == [("good",)]
+
+    def test_prefetch_runs_with_only_auto_next_v2_on(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        """With classic auto-next off but v2 on, the next (reranked) track is
+        still prefetched ahead of the automatic advance."""
+        threads = _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.set_auto_next("off")
         session.play_video("cur", "Current")
         seed_embeddings(
             session.auto_next_v2_store,
