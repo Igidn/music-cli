@@ -43,17 +43,32 @@ class AutoNextV2Engine:
     def has_embedding(self, video_id: str) -> bool:
         return self.store.has_embedding(video_id, self.model_id)
 
-    def embed_track(self, video_id: str, path: str | Path) -> bool:
+    def embed_track(
+        self,
+        video_id: str,
+        path: str | Path,
+        *,
+        should_store: Callable[[], bool] | None = None,
+    ) -> bool:
         """Embed one cached file and store it. False when embedding failed
-        (decode/inference errors leave the track unindexed, never raise)."""
+        (decode/inference errors leave the track unindexed, never raise).
+
+        ``should_store`` is checked before any inference starts and again
+        (inside the store, under its lock) immediately before storing, so
+        a cancellation that lands mid-embed — disable/purge — never leaves
+        a stored embedding behind.
+        """
+        if should_store is not None and not should_store():
+            return False
         try:
             vector = self.embedder.embed_file(path)
         except Exception:  # noqa: BLE001 — embedding must never break playback
             return False
         if not vector:
             return False
-        self.store.upsert_embedding(video_id, self.model_id, vector)
-        return True
+        return self.store.upsert_embedding(
+            video_id, self.model_id, vector, should_store=should_store
+        )
 
     def unload(self, *, wait: bool = True) -> bool:
         """Release loaded model weights, keeping store and embedder object.
@@ -105,12 +120,16 @@ def backfill_embeddings(
     *,
     is_enabled: Callable[[], bool],
     on_progress: Callable[[int, int, str], None] | None = None,
+    on_error: Callable[[str, Exception], None] | None = None,
 ) -> int:
     """Embed every cached file that has no embedding yet.
 
     Re-checks ``is_enabled`` between tracks so ``auto-next-v2 disable`` (which flips
-    the setting mid-run) stops the pass; a chunk already embedding may
-    finish, but no new inference starts. Returns how many were embedded.
+    the setting mid-run) stops the pass, and passes it as the store's
+    ``should_store`` predicate so a track whose inference was cancelled
+    mid-flight is not stored either. A file that fails to embed is
+    reported via ``on_error`` (when given) and skipped — one bad file
+    never stops the pass. Returns how many were embedded **and stored**.
     """
     pairs = list(cached)
     done = 0
@@ -120,10 +139,13 @@ def backfill_embeddings(
         if not store.has_embedding(video_id, embedder.model_id):
             try:
                 vector = embedder.embed_file(path)
-            except Exception:  # noqa: BLE001 — skip undecodable files
+            except Exception as exc:  # noqa: BLE001 — skip undecodable files
+                if on_error is not None:
+                    on_error(video_id, exc)
                 vector = []
-            if vector:
-                store.upsert_embedding(video_id, embedder.model_id, vector)
+            if vector and store.upsert_embedding(
+                video_id, embedder.model_id, vector, should_store=is_enabled
+            ):
                 done += 1
         if on_progress is not None:
             on_progress(index, len(pairs), video_id)

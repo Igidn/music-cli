@@ -37,6 +37,13 @@ from dataclasses import dataclass
 LIKE_WEIGHT = 1.0
 COMPLETE_WEIGHT = 0.5
 COMPLETE_HALF_LIFE_SECONDS = 30 * 24 * 3600.0
+SKIP_HALF_LIFE_SECONDS = 7 * 24 * 3600.0
+
+# Label-free "same genre" neighbourhood (see same_genre_ids): candidates
+# within GENRE_SIMILARITY_MARGIN of the best cosine to the current track,
+# subject to an absolute GENRE_MIN_SIMILARITY floor.
+GENRE_MIN_SIMILARITY = 0.55
+GENRE_SIMILARITY_MARGIN = 0.12
 
 # Scoring knobs (spec decision 7).
 NEGATIVE_PENALTY = 0.5  # alpha: max cosine to a negative exemplar
@@ -126,6 +133,48 @@ def _unique_ids(video_ids: Iterable[str]) -> list[str]:
     return unique
 
 
+def same_genre_ids(
+    embeddings: Mapping[str, Vector],
+    current_video_id: str,
+    candidate_ids: Iterable[str],
+    *,
+    min_similarity: float = GENRE_MIN_SIMILARITY,
+    margin: float = GENRE_SIMILARITY_MARGIN,
+) -> list[str]:
+    """Candidates in the current track's embedding-space genre neighbourhood.
+
+    Label-free gating: no genre metadata is consulted. Candidates are
+    de-duplicated (order-stable) and restricted to ids that have an
+    embedding; the current track itself is never returned. When the
+    current track has no embedding vector, gating is impossible, so the
+    present candidates are returned unchanged (still de-duplicated and
+    order-stable). Otherwise the cutoff adapts to the best candidate:
+    ``max(min_similarity, top - margin)`` — the absolute floor keeps
+    unrelated tracks out when every similarity is low, while the margin
+    keeps the cluster around the closest neighbour when similarities are
+    high (real-world CLAP cosines cluster well above the floor).
+    """
+    present = [
+        video_id for video_id in _unique_ids(candidate_ids) if embeddings.get(video_id)
+    ]
+    current_vector = embeddings.get(current_video_id)
+    if not current_vector:
+        return [video_id for video_id in present if video_id != current_video_id]
+    similarities: dict[str, float] = {}
+    for video_id in present:
+        if video_id == current_video_id:
+            continue
+        similarities[video_id] = cosine(current_vector, embeddings[video_id])
+    if not similarities:
+        return []
+    cutoff = max(min_similarity, max(similarities.values()) - margin)
+    return [
+        video_id
+        for video_id in present
+        if video_id in similarities and similarities[video_id] >= cutoff
+    ]
+
+
 def preference_vector(
     embeddings: Mapping[str, Vector],
     events: Iterable[FeedbackEvent],
@@ -135,8 +184,10 @@ def preference_vector(
 ) -> tuple[float, ...] | None:
     """Positive-only query vector: normalize(sum(w*pos)).
 
-    Latest explicit likes contribute at full weight (no decay), completions
-    at a decaying :data:`COMPLETE_WEIGHT` (30-day half-life). Dislikes and
+    Latest explicit likes contribute at full weight (no decay); each other
+    track's completions contribute only their strongest decaying
+    :data:`COMPLETE_WEIGHT` (30-day half-life), and never for a track whose
+    latest rating is ``like``/``dislike``. Dislikes and
     skips are ignored here by design (see the module docstring) — they act
     as candidate-level penalties in :func:`rank_candidates`. Tracks without
     an embedding are ignored. Returns ``None`` when there are no usable
@@ -162,9 +213,25 @@ def preference_vector(
     for video_id, rating in ratings.items():
         if rating == "like":
             add(video_id, LIKE_WEIGHT)
+    # Completion evidence per track is its single strongest (latest)
+    # decayed completion, not a sum over every completion — repeated plays
+    # must not outweigh an explicit like arbitrarily. Tracks whose latest
+    # explicit rating is "like" already contribute at full weight, and
+    # tracks whose latest rating is "dislike" must not pull the query at
+    # all, so neither adds completion weight. A cleared rating leaves no
+    # entry in ``ratings``, so cleared tracks keep their completion
+    # evidence.
+    completion_weights: dict[str, float] = {}
     for event in event_list:
-        if event.kind == "complete":
-            add(event.video_id, _complete_weight(event.created_at, now))
+        if event.kind != "complete":
+            continue
+        if ratings.get(event.video_id) in ("like", "dislike"):
+            continue
+        weight = _complete_weight(event.created_at, now)
+        if weight > completion_weights.get(event.video_id, 0.0):
+            completion_weights[event.video_id] = weight
+    for video_id, weight in completion_weights.items():
+        add(video_id, weight)
 
     if totals is not None:
         norm = math.sqrt(sum(x * x for x in totals))
@@ -185,6 +252,7 @@ def rank_candidates(
     candidate_ids: Iterable[str] | None = None,
     ratings: Mapping[str, str] | None = None,
     negative_video_ids: Iterable[str] = (),
+    negative_weights: Mapping[str, float] | None = None,
     recent_video_ids: Iterable[str] = (),
     negative_penalty: float = NEGATIVE_PENALTY,
     recent_penalty: float = RECENT_PENALTY,
@@ -192,10 +260,14 @@ def rank_candidates(
 ) -> list[tuple[str, float]]:
     """Score candidates, best first.
 
-    ``score = cos(c, q) - alpha*max_j cos(c, neg_j) - beta*max_k cos(c, recent_k)``.
+    ``score = cos(c, q) - alpha*max_j (w_j * cos(c, neg_j)) - beta*max_k cos(c, recent_k)``.
     Negative exemplars are the ``negative_video_ids`` passed in (skips)
     **plus** every explicit dislike resolved from ``ratings`` — both attract
-    the alpha penalty. Exact-id dislikes are always excluded, as is any
+    the alpha penalty. ``negative_weights`` (e.g. decayed skip weights)
+    scale their exemplar's term; an explicit dislike always weighs at
+    least 1.0, an id in ``negative_video_ids`` with no entry in the mapping
+    defaults to 1.0, and any other mapped id uses its mapped weight.
+    Exact-id dislikes are always excluded, as is any
     other candidate whose cosine to an explicit dislike exceeds
     ``dislike_threshold`` (the conservative hard filter).
 
@@ -215,12 +287,22 @@ def rank_candidates(
     disliked_ids = {vid for vid, rating in ratings.items() if rating == "dislike"}
     liked_ids = {vid for vid, rating in ratings.items() if rating == "like"}
     dislike_vectors = [embeddings[vid] for vid in disliked_ids if vid in embeddings]
-    # Soft negatives = passed-in exemplars (skips) plus explicit dislikes.
-    negative_vectors = [
-        embeddings[vid]
-        for vid in _unique_ids([*negative_video_ids, *disliked_ids])
-        if vid in embeddings
-    ]
+    # Soft negatives = passed-in exemplars (skips) plus explicit dislikes,
+    # each carrying a weight that scales its cosine term. Dislikes floor
+    # at 1.0 even when a decayed skip weight exists for the same track.
+    weights = dict(negative_weights or {})
+    negative_exemplars: list[tuple[Vector, float]] = []
+    for vid in _unique_ids([*negative_video_ids, *weights, *disliked_ids]):
+        vector = embeddings.get(vid)
+        if vector is None:
+            continue
+        if vid in disliked_ids:
+            weight = max(1.0, weights.get(vid, 0.0))
+        elif vid in weights:
+            weight = weights[vid]
+        else:
+            weight = 1.0
+        negative_exemplars.append((vector, weight))
     recent_vectors = [embeddings[vid] for vid in recent_video_ids if vid in embeddings]
     if candidate_ids is None:
         pool = list(embeddings)
@@ -237,9 +319,9 @@ def rank_candidates(
         ):
             continue
         score = cosine(vector, query)
-        if not protected and negative_vectors:
+        if not protected and negative_exemplars:
             score -= negative_penalty * max(
-                cosine(vector, neg) for neg in negative_vectors
+                weight * cosine(vector, neg) for neg, weight in negative_exemplars
             )
         if recent_vectors:
             score -= recent_penalty * max(
@@ -308,16 +390,36 @@ def scored_auto_next_v2_picks(
     ``None``), best first, before any diversity re-ranking.
 
     The session needs the scores themselves so it can subtract its
-    same-artist penalty and re-sort before diversifying. Skip exemplar ids
-    are de-duplicated (order-stable) before they feed the soft penalty;
-    dislikes join them inside :func:`rank_candidates` via the ratings.
+    same-artist penalty and re-sort before diversifying. Skip exemplars
+    decay with a :data:`SKIP_HALF_LIFE_SECONDS` (7-day) half-life — each
+    skipped track's weight is the strongest decayed weight among its skip
+    events — and a skip is ignored entirely when the track's latest
+    explicit rating is ``like`` (the like supersedes the older skip).
+    Dislikes join the negatives inside :func:`rank_candidates` via the
+    ratings, at full weight regardless of any decayed skip weight.
     """
+    now_value = time.time() if now is None else now
     event_list = list(events)
+    ratings = latest_ratings(event_list)
+    negative_weights: dict[str, float] = {}
+    for event in event_list:
+        if event.kind != "skip" or ratings.get(event.video_id) == "like":
+            continue
+        weight = _decayed_weight(
+            1.0, SKIP_HALF_LIFE_SECONDS, event.created_at, now_value
+        )
+        if weight > negative_weights.get(event.video_id, 0.0):
+            negative_weights[event.video_id] = weight
+    negative_weights = {
+        video_id: weight
+        for video_id, weight in negative_weights.items()
+        if weight > 1e-6
+    }
     query = preference_vector(
         embeddings,
         event_list,
         fallback_video_id=current_video_id,
-        now=now,
+        now=now_value,
     )
     if query is None:
         return []
@@ -326,10 +428,9 @@ def scored_auto_next_v2_picks(
         query,
         current_video_id=current_video_id,
         candidate_ids=candidate_ids,
-        ratings=latest_ratings(event_list),
-        negative_video_ids=_unique_ids(
-            e.video_id for e in event_list if e.kind == "skip"
-        ),
+        ratings=ratings,
+        negative_video_ids=list(negative_weights),
+        negative_weights=negative_weights,
         recent_video_ids=recent_video_ids,
     )
 

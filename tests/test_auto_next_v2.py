@@ -13,6 +13,7 @@ import sys
 import time
 import types
 import wave
+from pathlib import Path
 from typing import ClassVar
 
 import pytest
@@ -20,6 +21,9 @@ import pytest
 from music_cli.auto_next_v2 import model as auto_next_v2_model
 from music_cli.auto_next_v2.engine import AutoNextV2Engine, backfill_embeddings
 from music_cli.auto_next_v2.rank import (
+    GENRE_MIN_SIMILARITY,
+    GENRE_SIMILARITY_MARGIN,
+    SKIP_HALF_LIFE_SECONDS,
     FeedbackEvent,
     cosine,
     diversify_scored,
@@ -29,6 +33,8 @@ from music_cli.auto_next_v2.rank import (
     preference_vector,
     rank_candidates,
     ranked_auto_next_v2_picks,
+    same_genre_ids,
+    scored_auto_next_v2_picks,
 )
 from music_cli.auto_next_v2.store import AutoNextV2Store
 from music_cli.core.db import SCHEMA_VERSION, ensure_schema, open_db
@@ -62,6 +68,79 @@ class TestVectorMath:
             event("c", "skip"),  # implicit events are not ratings
         ]
         assert latest_ratings(events) == {"a": "dislike", "c": "like"}
+
+
+class TestSameGenreIds:
+    EMBEDDINGS: ClassVar = {
+        "cur": (1.0, 0.0),
+        "close": (0.99, 0.14106),  # cos ~0.990 to cur
+        "near": (0.9, 0.43589),  # cos ~0.900 to cur
+        "orthogonal": (0.0, 1.0),
+        "opposite": (-1.0, 0.0),
+    }
+
+    def test_constants(self):
+        assert SKIP_HALF_LIFE_SECONDS == 7 * 24 * 3600.0
+        assert GENRE_MIN_SIMILARITY == 0.55
+        assert GENRE_SIMILARITY_MARGIN == 0.12
+
+    def test_close_neighbours_kept_other_genre_filtered(self):
+        # top ~0.990 -> cutoff max(0.55, 0.870) keeps close/near only.
+        result = same_genre_ids(
+            self.EMBEDDINGS,
+            "cur",
+            ["orthogonal", "close", "opposite", "near"],
+        )
+        assert result == ["close", "near"]
+
+    def test_current_itself_excluded_from_similarities_and_result(self):
+        embeddings = {
+            **self.EMBEDDINGS,
+            "edge": (0.875, 0.48412),  # cos ~0.875 to cur
+        }
+        result = same_genre_ids(embeddings, "cur", ["cur", "edge", "near", "close"])
+        # Cur (cos 1.0) is excluded from the similarity max: with top=0.99
+        # the cutoff is ~0.87 so "edge" survives; counting cur would raise
+        # it to 0.88 and drop "edge". Cur itself is never returned either.
+        assert result == ["edge", "near", "close"]
+
+    def test_missing_current_returns_present_candidates_unchanged(self):
+        result = same_genre_ids(
+            self.EMBEDDINGS,
+            "missing",
+            ["orthogonal", "missing", "close", "nope"],
+        )
+        assert result == ["orthogonal", "close"]
+
+    def test_current_without_vector_returns_present_candidates(self):
+        embeddings = {**self.EMBEDDINGS, "cur": ()}
+        result = same_genre_ids(embeddings, "cur", ["orthogonal", "near"])
+        assert result == ["orthogonal", "near"]
+
+    def test_order_stable_and_deduplicated(self):
+        result = same_genre_ids(
+            self.EMBEDDINGS, "missing", ["near", "close", "near", "close", "near"]
+        )
+        assert result == ["near", "close"]
+        # And in the gating branch the original order is preserved too.
+        gated = same_genre_ids(
+            self.EMBEDDINGS, "cur", ["near", "close", "near", "orthogonal"]
+        )
+        assert gated == ["near", "close"]
+
+    def test_min_floor_blocks_unrelated_when_best_similarity_is_low(self):
+        embeddings = {
+            "cur": (1.0, 0.0),
+            "weak": (0.4, 0.91652),  # cos 0.4 — below the 0.55 floor
+            "orthogonal": (0.0, 1.0),
+        }
+        # top - margin = 0.28 would pass "weak"; the floor must not.
+        assert same_genre_ids(embeddings, "cur", ["weak", "orthogonal"]) == []
+
+    def test_no_present_candidates(self):
+        assert same_genre_ids(self.EMBEDDINGS, "cur", []) == []
+        assert same_genre_ids(self.EMBEDDINGS, "cur", ["nope"]) == []
+        assert same_genre_ids({}, "cur", ["close"]) == []
 
 
 class TestPreferenceVector:
@@ -145,6 +224,56 @@ class TestPreferenceVector:
         )
         assert fresh[0] > old[0] > 0  # direction changes with decay applied
 
+    def test_completed_then_disliked_does_not_pull_query(self):
+        embeddings = {"hated": (1.0, 0.0), "liked": (0.0, 1.0)}
+        events = [
+            event("hated", "complete"),
+            event("hated", "dislike"),
+            event("liked", "like"),
+        ]
+        query = preference_vector(embeddings, events, now=NOW)
+        assert query == pytest.approx((0.0, 1.0))
+
+    def test_cleared_track_keeps_completion_evidence(self):
+        # Clearing removes the rating but not the completion: the cleared
+        # track's (max) completion weight still pulls the query.
+        embeddings = {"done": (1.0, 0.0), "liked": (0.0, 1.0)}
+        events = [
+            event("done", "like"),
+            event("done", "clear"),
+            event("done", "complete"),
+            event("liked", "like"),
+        ]
+        query = preference_vector(embeddings, events, now=NOW)
+        assert 0 < query[0] < query[1]
+
+    def test_repeated_completions_equal_one_max_weight(self):
+        embeddings = {"done": (1.0, 0.0), "liked": (0.0, 1.0)}
+        single = preference_vector(
+            embeddings,
+            [event("liked", "like"), event("done", "complete")],
+            now=NOW,
+        )
+        repeated = preference_vector(
+            embeddings,
+            [event("liked", "like")] + [event("done", "complete") for _ in range(5)],
+            now=NOW,
+        )
+        assert repeated == pytest.approx(single)
+        # One completion weighs 0.5 against the like's 1.0.
+        assert single == pytest.approx((0.5 / 1.25**0.5, 1.0 / 1.25**0.5))
+
+    def test_liked_and_completed_not_double_weighted(self):
+        embeddings = {"track": (1.0, 0.0), "anchor": (0.0, 1.0)}
+        events = [
+            event("track", "complete"),
+            event("track", "like"),
+            event("anchor", "like"),
+        ]
+        query = preference_vector(embeddings, events, now=NOW)
+        # Track contributes only its full like weight (1.0), not 1.0 + 0.5.
+        assert query == pytest.approx((0.5**0.5, 0.5**0.5))
+
 
 class TestRanking:
     EMBEDDINGS: ClassVar = {
@@ -210,6 +339,83 @@ class TestRanking:
         )
         assert fresh[0][0] == "a"  # tie broken by id
         assert tired[0][0] == "b"
+
+    def test_negative_weights_scale_soft_penalty(self):
+        embeddings = {"neg": (1.0, 0.0), "cand": (0.8, 0.6)}
+        weighted = rank_candidates(
+            embeddings,
+            (1.0, 0.0),
+            candidate_ids=["cand"],
+            negative_weights={"neg": 0.5},
+        )
+        legacy = rank_candidates(
+            embeddings,
+            (1.0, 0.0),
+            candidate_ids=["cand"],
+            negative_video_ids=["neg"],
+        )
+        assert dict(weighted)["cand"] == pytest.approx(0.8 - 0.5 * 0.5 * 0.8)
+        assert dict(legacy)["cand"] == pytest.approx(0.8 - 0.5 * 0.8)
+        # An explicit dislike floors its weight at 1.0 even with a decayed
+        # skip weight present for the same track.
+        disliked = rank_candidates(
+            embeddings,
+            (1.0, 0.0),
+            candidate_ids=["cand"],
+            ratings={"neg": "dislike"},
+            negative_weights={"neg": 0.5},
+            dislike_threshold=0.99,
+        )
+        assert dict(disliked)["cand"] == pytest.approx(0.8 - 0.5 * 0.8)
+
+    def test_skip_penalty_decays_with_seven_day_half_life(self):
+        # Query is the liked anchor (0,1); "cand" is orthogonal to it but
+        # identical to the skipped track, so its score is purely the
+        # decayed skip penalty: -0.5 * w.
+        embeddings = {
+            "liked": (0.0, 1.0),
+            "skipped": (1.0, 0.0),
+            "cand": (1.0, 0.0),
+        }
+
+        def score_for(skip_at):
+            scored = scored_auto_next_v2_picks(
+                embeddings,
+                [event("liked", "like"), event("skipped", "skip", at=skip_at)],
+                candidate_ids=["cand"],
+                now=NOW,
+            )
+            return dict(scored)["cand"]
+
+        assert score_for(NOW) == pytest.approx(-0.5)
+        assert score_for(NOW - SKIP_HALF_LIFE_SECONDS) == pytest.approx(-0.25)
+        assert score_for(NOW - 2 * SKIP_HALF_LIFE_SECONDS) == pytest.approx(-0.125)
+        # ~140 days: weight 0.5**20 < 1e-6, dropped entirely.
+        assert score_for(NOW - 20 * SKIP_HALF_LIFE_SECONDS) == pytest.approx(
+            0.0, abs=1e-9
+        )
+
+    def test_skipped_then_liked_track_no_longer_penalises_neighbours(self):
+        # "x" was skipped then liked: the like supersedes the skip, so a
+        # candidate similar to x is not penalised for resembling x. (The
+        # liked-candidate protection alone would not cover "y" here.)
+        embeddings = {
+            "cur": (1.0, 0.0),
+            "x": (1.0, 0.0),
+            "y": (0.9, 0.43589),  # cos ~0.9 to x / to the query (x liked)
+            "z": (0.0, 1.0),
+        }
+        events = [event("x", "skip"), event("x", "like")]
+        scored = dict(
+            scored_auto_next_v2_picks(
+                embeddings,
+                events,
+                current_video_id="cur",
+                candidate_ids=["y", "z"],
+                now=NOW,
+            )
+        )
+        assert scored["y"] == pytest.approx(0.9, abs=1e-3)
 
     def test_current_excluded_and_empty_pool(self):
         assert (
@@ -277,6 +483,52 @@ class TestStore:
         assert [e.kind for e in events] == ["like", "dislike", "skip"]
         assert events[-1].listened_seconds == 4.0
 
+    def test_upsert_cancelled_by_predicate_stores_nothing(self, store):
+        assert store.upsert_embedding("v1", "model/a", [1.0], should_store=lambda: True)
+        assert store.has_embedding("v1", "model/a")
+        assert not store.upsert_embedding(
+            "v2", "model/a", [1.0], should_store=lambda: False
+        )
+        assert not store.has_embedding("v2", "model/a")
+        # A cancelled write after a purge must not resurrect anything.
+        store.purge()
+        assert not store.upsert_embedding(
+            "v1", "model/a", [1.0], should_store=lambda: False
+        )
+        assert store.embedding_count() == 0
+
+    def test_upsert_cancelled_does_not_reopen_closed_store(self, store):
+        store.upsert_embedding("v1", "model/a", [1.0])
+        store.close()
+        assert store._conn is None
+        assert not store.upsert_embedding(
+            "v2", "model/a", [1.0], should_store=lambda: False
+        )
+        assert store._conn is None
+
+    def test_prune_implicit_feedback_keeps_explicit_rows(self, store):
+        store.record_feedback("old-skip", "skip", created_at=NOW - 100)
+        store.record_feedback("old-complete", "complete", created_at=NOW - 90)
+        store.record_feedback("old-like", "like", created_at=NOW - 100)
+        store.record_feedback("old-dislike", "dislike", created_at=NOW - 100)
+        store.record_feedback("old-like", "clear", created_at=NOW - 80)
+        store.record_feedback("recent-skip", "skip", created_at=NOW - 10)
+        store.record_feedback("boundary-skip", "skip", created_at=NOW - 50)
+
+        deleted = store.prune_implicit_feedback(before=NOW - 50)
+
+        assert deleted == 2  # only the two old implicit rows (<, not <=)
+        remaining = {(e.video_id, e.kind) for e in store.feedback_events()}
+        assert ("old-skip", "skip") not in remaining
+        assert ("old-complete", "complete") not in remaining
+        assert ("recent-skip", "skip") in remaining
+        assert ("boundary-skip", "skip") in remaining
+        # Explicit rows are never pruned, however old.
+        assert ("old-dislike", "dislike") in remaining
+        assert ("old-like", "like") in remaining
+        assert ("old-like", "clear") in remaining
+        assert store.latest_ratings() == {"old-dislike": "dislike"}
+
     def test_purge_clears_everything(self, store):
         store.upsert_embedding("v1", "model/a", [1.0])
         store.record_feedback("v1", "like")
@@ -334,44 +586,106 @@ class TestModelPlumbing:
         assert isinstance(samples, array.array)  # not a tuple of Python floats
         assert len(samples) > 40000  # resampled to 48 kHz, roughly 1 s
 
+    def test_model_key_includes_revision(self):
+        expected = f"{auto_next_v2_model.MODEL_ID}@{auto_next_v2_model.MODEL_REVISION}"
+        assert auto_next_v2_model.MODEL_KEY == expected
+        assert auto_next_v2_model.ClapEmbedder.model_id == expected
+        # The bare repo id is still what gets downloaded.
+        assert auto_next_v2_model.MODEL_ID == "laion/clap-htsat-fused"
+
     def test_model_is_downloaded_check(self, tmp_path):
-        assert not auto_next_v2_model.model_is_downloaded(tmp_path)
+        model = auto_next_v2_model
+        assert not model.model_is_downloaded(tmp_path)
+        # A lone config.json is an interrupted download, not a model.
         (tmp_path / "config.json").write_text("{}")
-        assert auto_next_v2_model.model_is_downloaded(tmp_path)
+        assert not model.model_is_downloaded(tmp_path)
+        # Config + weights counts even without our marker.
+        (tmp_path / "model.safetensors").write_bytes(b"x")
+        assert model.model_is_downloaded(tmp_path)
+        # Weights without a config do not count on their own.
+        weights_only = tmp_path / "weights-only"
+        weights_only.mkdir()
+        (weights_only / "model.bin").write_bytes(b"x")
+        assert not model.model_is_downloaded(weights_only)
+        # The completion marker alone counts.
+        marked = tmp_path / "marked"
+        marked.mkdir()
+        (marked / model.MODEL_COMPLETE_MARKER).write_text("")
+        assert model.model_is_downloaded(marked)
 
-    def test_ensure_downloads_pinned_snapshot(self, tmp_path, monkeypatch):
-        calls = []
-
-        def fake_snapshot_download(repo_id, revision, local_dir):
-            calls.append((repo_id, revision, local_dir))
-            (tmp_path / "config.json").write_text("{}")
-
+    def _install_fake_hub(self, monkeypatch, fake_snapshot_download):
         fake = types.ModuleType("huggingface_hub")
         fake.snapshot_download = fake_snapshot_download
         monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
 
-        target = auto_next_v2_model.ensure_model_downloaded(tmp_path)
-        assert target == tmp_path
+    def test_ensure_downloads_pinned_snapshot_into_staging_then_swaps(
+        self, tmp_path, monkeypatch
+    ):
+        calls = []
+
+        def fake_snapshot_download(repo_id, revision, local_dir):
+            calls.append((repo_id, revision, local_dir))
+            local = Path(local_dir)
+            local.mkdir(parents=True, exist_ok=True)
+            (local / "config.json").write_text("{}")
+            (local / "model.safetensors").write_bytes(b"x")
+
+        self._install_fake_hub(monkeypatch, fake_snapshot_download)
+
+        target_dir = tmp_path / "model"
+        staging = tmp_path / ".model.partial"
+        target = auto_next_v2_model.ensure_model_downloaded(target_dir)
+        assert target == target_dir
         assert calls == [
             (
                 auto_next_v2_model.MODEL_ID,
                 auto_next_v2_model.MODEL_REVISION,
-                str(tmp_path),
+                str(staging),
             )
         ]
+        assert (target_dir / "config.json").is_file()
+        assert (target_dir / "model.safetensors").is_file()
+        assert (target_dir / auto_next_v2_model.MODEL_COMPLETE_MARKER).is_file()
+        assert not staging.exists()
         # Second call is a no-op: the checkpoint is already present.
-        auto_next_v2_model.ensure_model_downloaded(tmp_path)
+        auto_next_v2_model.ensure_model_downloaded(target_dir)
         assert len(calls) == 1
 
-    def test_failed_download_propagates(self, tmp_path, monkeypatch):
+    def test_ensure_redownloads_partial_config_only_target(self, tmp_path, monkeypatch):
+        target_dir = tmp_path / "model"
+        target_dir.mkdir()
+        (target_dir / "config.json").write_text("{}")
+        assert not auto_next_v2_model.model_is_downloaded(target_dir)
+
+        calls = []
+
+        def fake_snapshot_download(repo_id, revision, local_dir):
+            calls.append(local_dir)
+            local = Path(local_dir)
+            local.mkdir(parents=True, exist_ok=True)
+            (local / "config.json").write_text("{}")
+            (local / "model.pt").write_bytes(b"x")
+
+        self._install_fake_hub(monkeypatch, fake_snapshot_download)
+        auto_next_v2_model.ensure_model_downloaded(target_dir)
+        assert len(calls) == 1
+        assert (target_dir / "model.pt").is_file()
+        assert (target_dir / auto_next_v2_model.MODEL_COMPLETE_MARKER).is_file()
+        assert not (tmp_path / ".model.partial").exists()
+        assert auto_next_v2_model.model_is_downloaded(target_dir)
+
+    def test_failed_download_propagates_and_leaves_no_target(
+        self, tmp_path, monkeypatch
+    ):
         def boom(**kwargs):
             raise RuntimeError("network down")
 
-        fake = types.ModuleType("huggingface_hub")
-        fake.snapshot_download = boom
-        monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
+        self._install_fake_hub(monkeypatch, boom)
+        target_dir = tmp_path / "model"
         with pytest.raises(RuntimeError, match="network down"):
-            auto_next_v2_model.ensure_model_downloaded(tmp_path)
+            auto_next_v2_model.ensure_model_downloaded(target_dir)
+        assert not target_dir.exists()
+        assert not (tmp_path / ".model.partial").exists()
 
     def test_missing_dependencies(self, monkeypatch):
         monkeypatch.setattr(
@@ -436,6 +750,21 @@ class TestIdleUnload:
         assert embedder.unload(wait=True) is True
         assert embedder._model is None
 
+    def test_unload_if_idle_is_nonblocking_while_inference_busy(self, tmp_path):
+        embedder = auto_next_v2_model.ClapEmbedder(tmp_path)
+        embedder._model = object()
+        embedder._last_used_at = time.monotonic() - 1000
+        embedder._inference_lock.acquire()
+        try:
+            # The status heartbeat must not stall behind a forward pass:
+            # busy inference defers the eviction instead of blocking.
+            assert embedder.unload_if_idle(300) is False
+            assert embedder._model is not None
+        finally:
+            embedder._inference_lock.release()
+        assert embedder.unload_if_idle(300) is True
+        assert embedder._model is None
+
     def test_terminate_active_decodes_signals_registered(self):
         class FakeProc:
             def __init__(self):
@@ -483,24 +812,88 @@ class FakeEmbedder:
         return [1.0, 0.0]
 
 
-class TestBackfill:
-    def test_backfill_skips_indexed_and_stops_when_disabled(self, store, tmp_path):
-        store.upsert_embedding("done", "fake-model", [0.0, 1.0])
+class TestEngineEmbedTrack:
+    def test_embed_track_stores_and_returns_true(self, store, tmp_path):
+        engine = AutoNextV2Engine(store, FakeEmbedder())
+        assert engine.embed_track("v1", tmp_path / "v1.m4a") is True
+        assert store.has_embedding("v1", "fake-model")
+
+    def test_embed_track_cancelled_before_inference_never_embeds(self, store, tmp_path):
         embedder = FakeEmbedder()
+        engine = AutoNextV2Engine(store, embedder)
+        assert (
+            engine.embed_track("v1", tmp_path / "v1.m4a", should_store=lambda: False)
+            is False
+        )
+        assert embedder.calls == []
+        assert not store.has_embedding("v1", "fake-model")
+
+    def test_embed_track_cancelled_mid_inference_stores_nothing(self, store, tmp_path):
         enabled = {"on": True}
 
-        def is_enabled():
-            # Disable after the first embedding lands.
-            if len(embedder.calls) >= 1:
-                enabled["on"] = False
-            return enabled["on"]
+        class CancellingEmbedder(FakeEmbedder):
+            def embed_file(self, path):
+                self.calls.append(str(path))
+                enabled["on"] = False  # disable lands during inference
+                return [1.0, 0.0]
 
+        embedder = CancellingEmbedder()
+        engine = AutoNextV2Engine(store, embedder)
+        result = engine.embed_track(
+            "v1", tmp_path / "v1.m4a", should_store=lambda: enabled["on"]
+        )
+        assert result is False
+        assert embedder.calls == [str(tmp_path / "v1.m4a")]  # inference ran...
+        assert not store.has_embedding("v1", "fake-model")  # ...but not stored
+
+
+class TestBackfill:
+    def test_backfill_skips_indexed_and_stops_when_disabled_mid_inference(
+        self, store, tmp_path
+    ):
+        store.upsert_embedding("done", "fake-model", [0.0, 1.0])
+        enabled = {"on": True}
+
+        class DisablingEmbedder(FakeEmbedder):
+            def embed_file(self, path):
+                self.calls.append(str(path))
+                enabled["on"] = False  # disable lands during inference
+                return [1.0, 0.0]
+
+        embedder = DisablingEmbedder()
         pairs = [
             ("done", tmp_path / "done.m4a"),
             ("todo1", tmp_path / "todo1.m4a"),
             ("todo2", tmp_path / "todo2.m4a"),
         ]
-        embedded = backfill_embeddings(pairs, store, embedder, is_enabled=is_enabled)
+        embedded = backfill_embeddings(
+            pairs, store, embedder, is_enabled=lambda: enabled["on"]
+        )
+        # The in-flight result is NOT stored after the disable, so nothing
+        # counts as embedded and no further inference starts.
+        assert embedded == 0
+        assert embedder.calls == [str(tmp_path / "todo1.m4a")]
+        assert not store.has_embedding("todo1", "fake-model")
+        assert not store.has_embedding("todo2", "fake-model")
+
+    def test_backfill_stops_after_progress_disables(self, store, tmp_path):
+        embedder = FakeEmbedder()
+        enabled = {"on": True}
+
+        def on_progress(index, total, video_id):
+            enabled["on"] = False
+
+        pairs = [
+            ("todo1", tmp_path / "todo1.m4a"),
+            ("todo2", tmp_path / "todo2.m4a"),
+        ]
+        embedded = backfill_embeddings(
+            pairs,
+            store,
+            embedder,
+            is_enabled=lambda: enabled["on"],
+            on_progress=on_progress,
+        )
         assert embedded == 1
         assert embedder.calls == [str(tmp_path / "todo1.m4a")]
         assert store.has_embedding("todo1", "fake-model")
@@ -519,3 +912,28 @@ class TestBackfill:
         embedded = backfill_embeddings(pairs, store, embedder, is_enabled=lambda: True)
         assert embedded == 1
         assert store.has_embedding("good", "fake-model")
+
+    def test_backfill_reports_errors_via_on_error(self, store, tmp_path):
+        class PickyEmbedder(FakeEmbedder):
+            def embed_file(self, path):
+                self.calls.append(str(path))
+                if "bad" in str(path):
+                    raise RuntimeError("nope")
+                return [1.0, 0.0]
+
+        embedder = PickyEmbedder()
+        errors = []
+        pairs = [("bad", tmp_path / "bad.m4a"), ("good", tmp_path / "good.m4a")]
+        embedded = backfill_embeddings(
+            pairs,
+            store,
+            embedder,
+            is_enabled=lambda: True,
+            on_error=lambda video_id, exc: errors.append((video_id, exc)),
+        )
+        assert embedded == 1
+        assert store.has_embedding("good", "fake-model")
+        assert len(errors) == 1
+        assert errors[0][0] == "bad"
+        assert isinstance(errors[0][1], RuntimeError)
+        assert str(errors[0][1]) == "nope"

@@ -27,6 +27,12 @@ from .rank import normalize
 MODEL_ID = "laion/clap-htsat-fused"
 #: Pinned checkpoint revision (HF commit sha) — downloads are reproducible.
 MODEL_REVISION = "365dea6ef167def6676140ed93bbc43f84dabb28"
+#: Stored embeddings are keyed by this, not the bare repo id, so changing
+#: the pinned checkpoint can never silently reuse incompatible embeddings.
+MODEL_KEY = f"{MODEL_ID}@{MODEL_REVISION}"
+#: Written into a download only after it completes; its presence marks a
+#: fully staged snapshot (see :func:`ensure_model_downloaded`).
+MODEL_COMPLETE_MARKER = ".music-cli-download-complete"
 MODEL_DIR_NAME = "laion-clap-htsat-fused"
 EMBEDDING_DIM = 512
 SAMPLE_RATE = 48000
@@ -57,10 +63,28 @@ def model_dir() -> Path:
     return default_cache_dir() / "models" / MODEL_DIR_NAME
 
 
+def _has_model_weights(target: Path) -> bool:
+    """Whether a top-level weights file is present in ``target``."""
+    if not target.is_dir():
+        return False
+    return any(
+        path.is_file()
+        for pattern in ("*.safetensors", "*.bin", "*.pt")
+        for path in target.glob(pattern)
+    )
+
+
 def model_is_downloaded(directory: str | Path | None = None) -> bool:
-    """Whether a completed model download is present at ``directory``."""
+    """Whether a completed model download is present at ``directory``.
+
+    A lone ``config.json`` (an interrupted download) does not count: the
+    directory must carry the completion marker written by
+    :func:`ensure_model_downloaded`, or both a config and actual weights.
+    """
     target = Path(directory) if directory is not None else model_dir()
-    return (target / "config.json").is_file()
+    if (target / MODEL_COMPLETE_MARKER).is_file():
+        return True
+    return (target / "config.json").is_file() and _has_model_weights(target)
 
 
 def missing_auto_next_v2_dependencies() -> list[str]:
@@ -91,12 +115,35 @@ def ensure_model_downloaded(
         return target
     from huggingface_hub import snapshot_download
 
-    target.mkdir(parents=True, exist_ok=True)
-    snapshot_download(
-        repo_id=MODEL_ID,
-        revision=MODEL_REVISION,
-        local_dir=str(target),
-    )
+    # Download into a sibling staging dir first and swap it into place
+    # only once complete: an interrupted download can never leave a
+    # half-written checkpoint at ``target`` masquerading as present (the
+    # old code downloaded straight into ``target``, where a stray
+    # config.json alone made model_is_downloaded() return True).
+    staging = target.parent / f".{target.name}.partial"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if staging.is_dir() and not staging.is_symlink():
+        shutil.rmtree(staging)
+    elif staging.exists() or staging.is_symlink():
+        staging.unlink()
+    staging.mkdir(parents=True, exist_ok=True)
+    try:
+        snapshot_download(
+            repo_id=MODEL_ID,
+            revision=MODEL_REVISION,
+            local_dir=str(staging),
+        )
+        (staging / MODEL_COMPLETE_MARKER).write_text("", encoding="utf-8")
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        if staging.is_symlink() or staging.is_file():
+            staging.unlink(missing_ok=True)
+        raise
+    if target.is_dir() and not target.is_symlink():
+        shutil.rmtree(target)
+    elif target.exists() or target.is_symlink():
+        target.unlink()
+    staging.rename(target)
     return target
 
 
@@ -214,7 +261,7 @@ def decode_audio(path: str | Path) -> array.array[float]:
 class ClapEmbedder:
     """LAION-CLAP over 3 windows per track. Loads the model on first use."""
 
-    model_id = MODEL_ID
+    model_id = MODEL_KEY
 
     def __init__(self, directory: str | Path | None = None) -> None:
         self._directory = Path(directory) if directory is not None else model_dir()
@@ -232,21 +279,30 @@ class ClapEmbedder:
         chunks = select_chunks(samples)
         if not chunks:
             raise RuntimeError(f"no audio decoded from {path}")
-        self._ensure_loaded()
         import torch
 
+        # Hold the inference lock from load through the forward pass (lock
+        # order inference -> _lock, matching unload) and capture local
+        # references: unload can then never drop the weights between
+        # _ensure_loaded() and inference (the old race). Mean-pooling
+        # below is pure arithmetic on the detached vectors, so it stays
+        # outside the lock.
         with self._inference_lock:
-            inputs = self._processor(
+            self._ensure_loaded()
+            processor = self._processor
+            model = self._model
+            device = self._device
+            inputs = processor(
                 audio=[list(chunk) for chunk in chunks],
                 sampling_rate=SAMPLE_RATE,
                 return_tensors="pt",
             )
             inputs = {
-                key: value.to(self._device) if hasattr(value, "to") else value
+                key: value.to(device) if hasattr(value, "to") else value
                 for key, value in inputs.items()
             }
             with torch.no_grad():
-                features = self._model.get_audio_features(**inputs)
+                features = model.get_audio_features(**inputs)
             # transformers 5.x returns a BaseModelOutputWithPooling whose
             # pooler_output is the projected embedding; 4.x returns it directly.
             pooled_output = getattr(features, "pooler_output", None)
@@ -268,20 +324,18 @@ class ClapEmbedder:
         """
         terminate_active_decodes()
         if wait:
-            with self._lock, self._inference_lock:
+            # Inference lock first (the embed path's order) so a forward
+            # pass in flight finishes before its weights disappear.
+            with self._inference_lock, self._lock:
                 self._drop_weights()
             return True
-        if not self._lock.acquire(blocking=False):
+        if not self._inference_lock.acquire(blocking=False):
             return False
         try:
-            if not self._inference_lock.acquire(blocking=False):
-                return False
-            try:
+            with self._lock:
                 self._drop_weights()
-            finally:
-                self._inference_lock.release()
         finally:
-            self._lock.release()
+            self._inference_lock.release()
         return True
 
     def _drop_weights(self) -> None:
@@ -301,8 +355,9 @@ class ClapEmbedder:
             return False
         if time.monotonic() - self._last_used_at < idle_seconds:
             return False
-        self.unload()
-        return True
+        # Non-blocking: never stall the status heartbeat behind a forward
+        # pass (or a model load) — busy inference simply defers eviction.
+        return self.unload(wait=False)
 
     def _ensure_loaded(self) -> None:
         if self._model is not None:

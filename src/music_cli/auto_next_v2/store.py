@@ -13,7 +13,7 @@ import sqlite3
 import struct
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from ..core.db import open_db_with_recovery
@@ -45,11 +45,25 @@ class AutoNextV2Store:
     # -- embeddings ------------------------------------------------------
 
     def upsert_embedding(
-        self, video_id: str, model_id: str, embedding: Sequence[float]
-    ) -> None:
-        """Store (or replace) one track's embedding for ``model_id``."""
+        self,
+        video_id: str,
+        model_id: str,
+        embedding: Sequence[float],
+        *,
+        should_store: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Store (or replace) one track's embedding for ``model_id``.
+
+        ``should_store``, when given, is re-checked under the store lock
+        before SQLite is touched: a cancelled write (feature disabled /
+        purged mid-embed) is atomic with :meth:`purge` under the same
+        lock, so it can neither resurrect purged rows nor reopen a closed
+        connection. Returns whether the embedding was stored.
+        """
         vector = tuple(float(value) for value in embedding)
         with self._lock:
+            if should_store is not None and not should_store():
+                return False
             conn = self._ensure_open()
             conn.execute(
                 """
@@ -64,6 +78,7 @@ class AutoNextV2Store:
                 (video_id, model_id, len(vector), _pack(vector), time.time()),
             )
             conn.commit()
+            return True
 
     def get_embedding(
         self, video_id: str, model_id: str | None = None
@@ -207,6 +222,22 @@ class AutoNextV2Store:
         for rating in self.latest_ratings().values():
             counts[rating] = counts.get(rating, 0) + 1
         return counts
+
+    def prune_implicit_feedback(self, before: float) -> int:
+        """Delete implicit (``skip``/``complete``) events older than ``before``.
+
+        Explicit ``like``/``dislike``/``clear`` rows are never pruned, so
+        ratings survive pruning. Returns how many rows were deleted.
+        """
+        with self._lock:
+            conn = self._ensure_open()
+            cursor = conn.execute(
+                "DELETE FROM feedback_events "
+                "WHERE kind IN ('skip', 'complete') AND created_at < ?",
+                (before,),
+            )
+            conn.commit()
+            return int(cursor.rowcount)
 
     def purge(self) -> None:
         """Delete every embedding and feedback row (auto-next-v2 disable --purge)."""
