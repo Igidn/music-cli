@@ -391,6 +391,54 @@ class TestIdleUnload:
         engine = AutoNextV2Engine(store, FakeEmbedder())
         assert engine.unload_if_idle(0) is False
 
+    def test_unload_wait_false_skips_busy_inference(self, tmp_path):
+        embedder = auto_next_v2_model.ClapEmbedder(tmp_path)
+        embedder._model = object()
+        embedder._inference_lock.acquire()
+        try:
+            # Quit/disable must not stall behind a running forward pass.
+            assert embedder.unload(wait=False) is False
+            assert embedder._model is not None
+        finally:
+            embedder._inference_lock.release()
+        assert embedder.unload(wait=True) is True
+        assert embedder._model is None
+
+    def test_terminate_active_decodes_signals_registered(self):
+        class FakeProc:
+            def __init__(self):
+                self.terminated = False
+
+            def terminate(self):
+                self.terminated = True
+
+        proc = FakeProc()
+        auto_next_v2_model._register_decode(proc)
+        try:
+            assert auto_next_v2_model.terminate_active_decodes() == 1
+            assert proc.terminated is True
+        finally:
+            auto_next_v2_model._unregister_decode(proc)
+
+    def test_engine_unload_forwards_wait(self, store):
+        class StubEmbedder(FakeEmbedder):
+            def __init__(self):
+                super().__init__()
+                self.unload_waits = []
+
+            def unload(self, *, wait=True):
+                self.unload_waits.append(wait)
+                return True
+
+        stub = StubEmbedder()
+        engine = AutoNextV2Engine(store, stub)
+        assert engine.unload(wait=False) is True
+        assert stub.unload_waits == [False]
+
+    def test_engine_unload_without_embedder_support(self, store):
+        engine = AutoNextV2Engine(store, FakeEmbedder())
+        assert engine.unload(wait=False) is False
+
 
 class FakeEmbedder:
     model_id = "fake-model"

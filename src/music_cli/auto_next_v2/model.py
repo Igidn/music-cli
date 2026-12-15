@@ -138,6 +138,37 @@ def select_chunks(
     return chunks
 
 
+_ACTIVE_DECODE_PROCESSES: set[subprocess.Popen[bytes]] = set()
+_ACTIVE_DECODE_LOCK = threading.Lock()
+
+
+def _register_decode(proc: subprocess.Popen[bytes]) -> None:
+    with _ACTIVE_DECODE_LOCK:
+        _ACTIVE_DECODE_PROCESSES.add(proc)
+
+
+def _unregister_decode(proc: subprocess.Popen[bytes]) -> None:
+    with _ACTIVE_DECODE_LOCK:
+        _ACTIVE_DECODE_PROCESSES.discard(proc)
+
+
+def terminate_active_decodes() -> int:
+    """Terminate any in-flight ffmpeg decodes (quit/disable must be instant).
+
+    Without this, exiting the daemon would orphan the decode subprocess,
+    which then keeps running (and holding its pipe) after the parent is
+    gone. Returns how many processes were signalled.
+    """
+    with _ACTIVE_DECODE_LOCK:
+        procs = list(_ACTIVE_DECODE_PROCESSES)
+    for proc in procs:
+        try:
+            proc.terminate()
+        except Exception:  # noqa: BLE001, S110 — already exited is fine
+            pass
+    return len(procs)
+
+
 def decode_audio(path: str | Path) -> array.array[float]:
     """Decode ``path`` to mono float32 samples at 48 kHz via ffmpeg.
 
@@ -148,7 +179,7 @@ def decode_audio(path: str | Path) -> array.array[float]:
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise RuntimeError("ffmpeg is not available to decode audio for embedding")
-    result = subprocess.run(  # noqa: S603 — fixed argv, path is a cache file
+    proc = subprocess.Popen(  # noqa: S603 — fixed argv, path is a cache file
         [
             ffmpeg,
             "-v",
@@ -163,15 +194,20 @@ def decode_audio(path: str | Path) -> array.array[float]:
             "f32le",
             "-",
         ],
-        capture_output=True,
-        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
-    if result.returncode != 0 or not result.stdout:
-        detail = result.stderr.decode("utf-8", "replace").strip()
+    _register_decode(proc)
+    try:
+        stdout, stderr = proc.communicate()
+    finally:
+        _unregister_decode(proc)
+    if proc.returncode != 0 or not stdout:
+        detail = stderr.decode("utf-8", "replace").strip()
         raise RuntimeError(f"ffmpeg could not decode {path}: {detail}")
     samples = array.array("f")
     # 4-byte alignment guard: drop a trailing partial float32 frame.
-    samples.frombytes(result.stdout[: len(result.stdout) - len(result.stdout) % 4])
+    samples.frombytes(stdout[: len(stdout) - len(stdout) % 4])
     return samples
 
 
@@ -221,13 +257,38 @@ class ClapEmbedder:
         pooled = [sum(vec[i] for vec in vectors) / len(vectors) for i in range(dim)]
         return list(normalize(tuple(pooled)))
 
-    def unload(self) -> None:
-        """Drop the loaded weights (auto-next-v2 disable) so RAM is released."""
-        with self._lock, self._inference_lock:
-            self._model = None
-            self._processor = None
-            self._device = None
-            self._last_used_at = None
+    def unload(self, *, wait: bool = True) -> bool:
+        """Drop the loaded weights so RAM is released. Returns True if dropped.
+
+        ``wait=False`` (quit/disable) never blocks on an in-flight
+        embedding: active ffmpeg decodes are terminated immediately, and
+        if inference currently holds the lock the weights are simply left
+        for the idle eviction / process exit to reclaim — the caller must
+        not be stalled behind a forward pass that may take seconds.
+        """
+        terminate_active_decodes()
+        if wait:
+            with self._lock, self._inference_lock:
+                self._drop_weights()
+            return True
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if not self._inference_lock.acquire(blocking=False):
+                return False
+            try:
+                self._drop_weights()
+            finally:
+                self._inference_lock.release()
+        finally:
+            self._lock.release()
+        return True
+
+    def _drop_weights(self) -> None:
+        self._model = None
+        self._processor = None
+        self._device = None
+        self._last_used_at = None
 
     def unload_if_idle(self, idle_seconds: float = MODEL_IDLE_UNLOAD_SECONDS) -> bool:
         """Release the weights after ``idle_seconds`` without an embedding.

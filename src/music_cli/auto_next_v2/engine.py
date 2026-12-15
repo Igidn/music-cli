@@ -8,6 +8,7 @@ model weights — :class:`~.model.ClapEmbedder` imports torch on first use.
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
@@ -54,11 +55,27 @@ class AutoNextV2Engine:
         self.store.upsert_embedding(video_id, self.model_id, vector)
         return True
 
-    def unload(self) -> None:
-        """Release loaded model weights, keeping store and embedder object."""
+    def unload(self, *, wait: bool = True) -> bool:
+        """Release loaded model weights, keeping store and embedder object.
+
+        ``wait=False`` forwards to embedders that support it (quit/disable
+        must never block behind an in-flight embedding); embedders whose
+        ``unload`` takes no keyword are called plainly. Returns True when
+        weights were actually dropped.
+        """
         unload = getattr(self.embedder, "unload", None)
-        if callable(unload):
-            unload()
+        if not callable(unload):
+            return False
+        try:
+            params = inspect.signature(unload).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "wait" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            return bool(unload(wait=wait))
+        unload()
+        return True
 
     def unload_if_idle(self, idle_seconds: float = MODEL_IDLE_UNLOAD_SECONDS) -> bool:
         """Release idle loaded weights; False when nothing was unloaded."""

@@ -223,14 +223,23 @@ class PlaybackSession:
     def _drop_auto_next_v2_engine(self) -> None:
         """Stop auto-next-v2 work now: cancel in-flight embedding starts and unload
         any loaded weights. The (cheap) engine object stays so a later
-        re-enable/reload reuses the same store/embedder seam."""
+        re-enable/reload reuses the same store/embedder seam.
+
+        The unload is non-blocking: quit/disable must never wait behind an
+        in-flight embedding (ffmpeg decodes are terminated by the
+        embedder; a running forward pass is abandoned to the idle eviction
+        or process exit instead of stalling shutdown).
+        """
         self._auto_next_v2_generation += 1
         self._invalidate_auto_next_v2_queue()
         engine = self._auto_next_v2_engine
         if engine is not None:
             unload = getattr(engine, "unload", None)
             if callable(unload):
-                unload()
+                try:
+                    unload(wait=False)
+                except TypeError:
+                    unload()
 
     def set_auto_next_v2(self, state: str) -> bool:
         """Turn auto-next-v2 on/off/toggle, persisting the setting.
@@ -269,9 +278,7 @@ class PlaybackSession:
         if self._auto_next_v2_enabled:
             ready = bool(self._ensure_auto_next_v2_engine().is_ready())
         else:
-            engine = self._auto_next_v2_engine
-            if engine is not None and callable(getattr(engine, "unload", None)):
-                engine.unload()
+            self._drop_auto_next_v2_engine()
         return {
             "enabled": self._auto_next_v2_enabled,
             "model_ready": ready,

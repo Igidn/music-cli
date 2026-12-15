@@ -1078,6 +1078,18 @@ class TestAutoNextV2:
         session.status()
         assert calls == [1]
 
+    def test_disabling_unloads_without_waiting(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        waits = []
+        engine.unload = lambda wait=True: waits.append(wait) or True
+        assert session.set_auto_next_v2("off") is False
+        assert waits == [False]
+
     def test_queue_entries_carry_ranked_scores(
         self, client, history, settings, tmp_path, monkeypatch
     ):
