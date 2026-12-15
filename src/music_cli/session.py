@@ -856,13 +856,24 @@ class PlaybackSession:
         without an embedding yet are not candidates — warming embeds them
         in the background and they join the pool on later passes; until
         then auto-next-v2 yields nothing (or only liked tracks) and the classic
-        queue order plays.
+        queue order plays. Recently played tracks (the last
+        :data:`RECENT_TRACK_LIMIT`) are excluded entirely, so a liked track
+        cannot be replayed immediately by the interleave.
         """
+        # Recently played tracks (the last RECENT_TRACK_LIMIT, current
+        # included) are never candidates — in particular a just-played
+        # liked track must not be replayed by the liked interleave or by
+        # its own outsized share of the preference vector.
+        recent = set(self._recent_video_ids)
         candidates: list[str] = []
         seen: set[str] = set()
         for track in self.client.queue:
             video_id = track.video_id
-            if video_id in embeddings and video_id not in seen:
+            if (
+                video_id in embeddings
+                and video_id not in seen
+                and video_id not in recent
+            ):
                 seen.add(video_id)
                 candidates.append(video_id)
         for video_id, rating in self._auto_next_v2_store.latest_ratings().items():
@@ -871,6 +882,7 @@ class PlaybackSession:
                 and video_id != current_id
                 and video_id in embeddings
                 and video_id not in seen
+                and video_id not in recent
             ):
                 seen.add(video_id)
                 candidates.append(video_id)
@@ -1043,18 +1055,31 @@ class PlaybackSession:
         return None
 
     def _track_meta(self, video_id: str) -> tuple[str, list[str], float | None]:
-        """Best known metadata for a auto-next-v2 candidate (cache, then history)."""
+        """Best known metadata for a auto-next-v2 candidate.
+
+        The live YouTube queue entry wins (fresh API metadata), then the
+        cache, then history. Cache/history rows whose title is the video
+        id itself are placeholders (adopted orphan cache files) and count
+        as missing — displaying them would show the id/link as the name.
+        """
+        for track in self.client.queue:
+            if track.video_id == video_id and track.title and track.title != video_id:
+                return (
+                    track.title,
+                    list(track.artists),
+                    _duration_seconds(track.duration),
+                )
         cache = getattr(self.client, "cache", None)
         if cache is not None:
             cached = cache.lookup(video_id)
-            if cached is not None:
+            if cached is not None and cached.title and cached.title != video_id:
                 return (
                     cached.title,
                     list(cached.artists),
                     _duration_seconds(cached.duration),
                 )
         for played in self._history.recent(500):
-            if played.video_id == video_id:
+            if played.video_id == video_id and played.title != video_id:
                 return (
                     played.title,
                     list(played.artists),

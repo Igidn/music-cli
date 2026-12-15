@@ -79,9 +79,15 @@ class PlayHistoryStore:
                 (video_id, title, artists, duration, played, last_played)
             VALUES (?, ?, ?, ?, 1, ?)
             ON CONFLICT(video_id) DO UPDATE SET
-                title = excluded.title,
-                artists = excluded.artists,
-                duration = excluded.duration,
+                -- A placeholder title (the video id itself, from a poisoned
+                -- cache entry) must never overwrite real metadata.
+                title = CASE
+                    WHEN excluded.title = excluded.video_id
+                    THEN play_history.title ELSE excluded.title END,
+                artists = CASE
+                    WHEN excluded.title = excluded.video_id
+                    THEN play_history.artists ELSE excluded.artists END,
+                duration = COALESCE(excluded.duration, play_history.duration),
                 played = play_history.played + 1,
                 last_played = excluded.last_played
             """,

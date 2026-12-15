@@ -279,6 +279,35 @@ class AudioCache:
                 self._dirty = True
             self._persist()
 
+    def update_meta(
+        self,
+        video_id: str,
+        *,
+        title: str,
+        artists: tuple[str, ...] = (),
+        duration: float | None = None,
+    ) -> bool:
+        """Refresh an entry's metadata in place (heals placeholder rows).
+
+        Entries adopted from orphan files carry ``title=video_id`` with no
+        artists/duration; once real metadata is known it is written back
+        here so later hits stop reporting the id as the track name.
+        Returns False when the entry (or its file) is absent.
+        """
+        with self._lock:
+            entry = self._entries.get(video_id)
+            if entry is None:
+                return False
+            path = self._tracks_dir / f"{video_id}.{entry['ext']}"
+            if not path.is_file():
+                return False
+            entry["title"] = title
+            entry["artists"] = list(artists)
+            entry["duration"] = duration
+            self._dirty = True
+            self._persist()
+            return True
+
     def pin(self, video_id: str) -> None:
         """Exempt ``video_id`` from cache eviction (offline downloads).
 

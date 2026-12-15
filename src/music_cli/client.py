@@ -10,7 +10,7 @@ from typing import Any
 
 from .core.errors import PlayerError
 from .player import create_player
-from .storage.cache import AudioCache, DownloadResult, TrackMeta
+from .storage.cache import AudioCache, CachedTrack, DownloadResult, TrackMeta
 from .storage.state import DownloadsStore
 from .yt.cookies import Cookies
 from .yt.extract import PlaylistTrack, StreamExtractor, StreamInfo, WatchPlaylist
@@ -141,19 +141,54 @@ class MusicClient:
         finally:
             self._in_flight.discard(video_id)
 
+    def _cached_stream(self, cached: CachedTrack) -> StreamInfo:
+        """StreamInfo for a cache hit, healing placeholder metadata.
+
+        Entries adopted from orphan files carry ``title=video_id`` with no
+        artists/duration; playing those verbatim would display the video
+        id as the track name in status/history. Resolve the real metadata
+        once and write it back to the cache index. Any failure falls back
+        to the cached placeholder so playback never breaks.
+        """
+        title = cached.title
+        artists = list(cached.artists)
+        duration = cached.duration
+        if not title or title == cached.video_id:
+            try:
+                resolved = self.extractor.resolve(cached.video_id)
+            except Exception:  # noqa: BLE001 — enrichment is best-effort
+                resolved = None
+            if (
+                resolved is not None
+                and resolved.title
+                and resolved.title != cached.video_id
+            ):
+                title = resolved.title
+                artists = list(resolved.artists)
+                duration = resolved.duration
+                update = getattr(self.cache, "update_meta", None)
+                if callable(update):
+                    update(
+                        cached.video_id,
+                        title=title,
+                        artists=tuple(artists),
+                        duration=duration,
+                    )
+        return StreamInfo(
+            video_id=cached.video_id,
+            title=title,
+            stream_url="",
+            artists=artists,
+            duration=duration,
+            ext=cached.ext,
+        )
+
     def _play_attempts(self, video_id: str) -> None:
         last_error: PlayerError | None = None
         if self.cache is not None:
             cached = self.cache.lookup(video_id)
             if cached is not None:
-                stream = StreamInfo(
-                    video_id=cached.video_id,
-                    title=cached.title,
-                    stream_url="",
-                    artists=list(cached.artists),
-                    duration=cached.duration,
-                    ext=cached.ext,
-                )
+                stream = self._cached_stream(cached)
                 self.player.play(stream)
                 if self._playback_started():
                     self.current = stream
@@ -258,14 +293,7 @@ class MusicClient:
         if client_name is None and self.cache is not None:
             cached = self.cache.lookup(video_id)
             if cached is not None:
-                return StreamInfo(
-                    video_id=cached.video_id,
-                    title=cached.title,
-                    stream_url="",
-                    artists=list(cached.artists),
-                    duration=cached.duration,
-                    ext=cached.ext,
-                )
+                return self._cached_stream(cached)
         extractor = (
             self.extractor
             if client_name is None

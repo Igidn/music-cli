@@ -1070,6 +1070,53 @@ class TestAutoNextV2:
         session.status()
         assert calls == [1]
 
+    def test_recently_played_liked_track_is_not_a_candidate(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        # The liked track was played two tracks ago: it sits in the recent
+        # window, so neither the queue scan nor the liked injection may
+        # offer it again (the reported replay bug).
+        session._recent_video_ids = ["liked1", "other1", "cur"]
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {"cur": (1.0, 0.0), "liked1": (1.0, 0.0), "good": (0.9, 0.1)},
+        )
+        session.set_feedback("liked1", "like")
+        client.queue = [make_track("liked1"), make_track("good")]
+        embeddings = session.auto_next_v2_store.all_embeddings("fake-model")
+        assert session._auto_next_v2_candidate_ids(embeddings, "cur") == ["good"]
+
+    def test_track_meta_prefers_queue_over_placeholder_cache(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        from music_cli.storage.cache import TrackMeta
+
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        target = client.cache.tmp_path("abc")
+        src = type(target)(f"{target}.m4a")
+        src.write_bytes(b"audio")
+        client.cache.commit(
+            "abc",
+            TrackMeta(title="abc", artists=(), duration=None, ext="m4a"),
+            src=src,
+        )
+        client.queue = [
+            make_track("abc", title="Real Queue Title", artists=("Queue Artist",))
+        ]
+        assert session._track_meta("abc") == (
+            "Real Queue Title",
+            ["Queue Artist"],
+            None,
+        )
+
     def test_auto_next_v2_pick_beats_radio_fallback(
         self, client, history, settings, tmp_path, monkeypatch
     ):

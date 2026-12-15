@@ -275,6 +275,19 @@ class TestCacheIntegration:
         assert client.current is stream
         assert len(client.player.played) == 1
 
+    def test_play_result_heals_placeholder_cached_title(self, client):
+        seed_cache(client, title="abc")  # placeholder: title == video_id
+        stream = client.play_result(make_result("abc"))
+        assert stream.title == "Stream abc"
+        assert client.extractor.resolved == ["abc"]
+        assert client.cache.lookup("abc").title == "Stream abc"
+
+    def test_prepare_playable_heals_placeholder_cached_title(self, client):
+        seed_cache(client, title="abc")
+        stream = client.prepare_playable("abc")
+        assert stream.title == "Stream abc"
+        assert client.cache.lookup("abc").title == "Stream abc"
+
     def test_play_result_invalidates_broken_cache_and_redownloads(self, client):
         seed_cache(client)
         client.player = FlakyPlayer()

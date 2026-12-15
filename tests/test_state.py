@@ -48,6 +48,24 @@ class TestPlayHistoryStore:
         assert track.duration == 200.0
         assert track.played == 2
 
+    def test_record_placeholder_title_does_not_overwrite_real_metadata(self, tmp_path):
+        store = PlayHistoryStore(tmp_path / "music-cli.db")
+        store.record(
+            PlayedTrack(
+                video_id="v1",
+                title="Real Title",
+                artists=("Artist",),
+                duration=100.0,
+            )
+        )
+        # A cache-hit play of a poisoned entry reports title == video_id.
+        store.record(PlayedTrack(video_id="v1", title="v1"))
+        track = store.most_recent()
+        assert track.title == "Real Title"
+        assert track.artists == ("Artist",)
+        assert track.duration == 100.0
+        assert track.played == 2
+
     def test_most_recent_orders_by_last_played(self, tmp_path):
         store = PlayHistoryStore(tmp_path / "music-cli.db")
         store.record(PlayedTrack(video_id="v1", title="First"))
