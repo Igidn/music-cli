@@ -58,6 +58,9 @@ class PlaylistTrack:
     video_type: str = ""
     thumbnail: str = ""
     counterpart_video_id: str = ""
+    # Auto-next-v2 ranking score when this entry came from the ranked
+    # queue view (display/debug only; None otherwise).
+    score: float | None = None
 
 
 @lru_cache(maxsize=1)

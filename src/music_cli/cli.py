@@ -520,6 +520,9 @@ def _cmd_queue(args: argparse.Namespace) -> int:
         artists = ", ".join(track.get("artists") or [])
         duration = format_duration(track.get("duration")) or "--:--"
         line.append(f" — {artists} ({duration})", style="dim")
+        score = track.get("score")
+        if isinstance(score, (int, float)) and not isinstance(score, bool):
+            line.append(f"  v2 {score:.2f}", style="dim")
         _console.print(line)
     return 0
 

@@ -890,6 +890,7 @@ class TestStatus:
             "title": "Stream v1",
             "artists": [],
             "duration": None,
+            "auto_next_v2_score": None,
         }
         assert status["position"] == 0.5
         assert status["duration"] == 200.0
@@ -899,6 +900,7 @@ class TestStatus:
                 "title": "Track One",
                 "artists": ["A", "B"],
                 "duration": "",
+                "score": None,
             }
         ]
         session.pause()
@@ -907,7 +909,13 @@ class TestStatus:
     def test_queue_dict_keys(self, client, session):
         client.queue = [make_track("t1", artists=("A",))]
         assert session.queue() == [
-            {"video_id": "t1", "title": "Track One", "artists": ["A"], "duration": ""}
+            {
+                "video_id": "t1",
+                "title": "Track One",
+                "artists": ["A"],
+                "duration": "",
+                "score": None,
+            }
         ]
 
 
@@ -1069,6 +1077,50 @@ class TestAutoNextV2:
         engine.unload_if_idle = lambda *args, **kwargs: calls.append(1) or False
         session.status()
         assert calls == [1]
+
+    def test_queue_entries_carry_ranked_scores(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {"cur": (1.0, 0.0), "good": (0.9, 0.1), "bad": (0.0, 1.0)},
+        )
+        client.queue = [
+            make_track("bad"),
+            make_track("good"),
+            make_track("raw"),
+        ]
+        entries = session.queue()
+        assert [e["video_id"] for e in entries] == ["good", "bad", "raw"]
+        assert isinstance(entries[0]["score"], float)
+        assert isinstance(entries[1]["score"], float)
+        assert entries[0]["score"] > entries[1]["score"]
+        assert entries[2]["score"] is None  # unembedded rest: unscored
+
+    def test_current_track_score_needs_feedback(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {"cur": (0.9, 0.1), "other": (1.0, 0.0)},
+        )
+        # No feedback yet: no preference vector, so no score (not a
+        # trivial self-dot of 1.0 from the fallback).
+        assert session.status()["track"]["auto_next_v2_score"] is None
+        session.set_feedback("other", "like")
+        score = session.status()["track"]["auto_next_v2_score"]
+        assert isinstance(score, float)
+        assert score > 0.9
 
     def test_recently_played_liked_track_is_not_a_candidate(
         self, client, history, settings, tmp_path, monkeypatch

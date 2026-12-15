@@ -14,7 +14,12 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from .auto_next_v2.rank import diversify_scored, scored_auto_next_v2_picks
+from .auto_next_v2.rank import (
+    cosine,
+    diversify_scored,
+    preference_vector,
+    scored_auto_next_v2_picks,
+)
 from .auto_next_v2.store import AutoNextV2Store
 from .client import MusicClient
 from .core.errors import PlayerError
@@ -141,8 +146,11 @@ class PlaybackSession:
         # (new play, new feedback, new embedding, auto-next-v2 toggled).
         self._auto_next_v2_cache_version = 0
         self._auto_next_v2_cache: (
-            tuple[Any, list[str], list[PlaylistTrack], set[str]] | None
+            tuple[Any, list[str], list[PlaylistTrack], set[str], dict[str, float]]
+            | None
         ) = None
+        # Cached current-track preference score, keyed by (version, video).
+        self._current_score_cache: tuple[tuple[int, str], float | None] | None = None
         # Serialises auto-next-v2 pool warming so overlapping kicks collapse into
         # the one running pass (which re-reads the live queue each step).
         self._warm_lock = threading.Lock()
@@ -949,6 +957,7 @@ class PlaybackSession:
         embeddings = self._auto_next_v2_store.all_embeddings(engine.model_id)
         picks: list[str] = []
         excluded: set[str] = set()
+        scores: dict[str, float] = {}
         if len(embeddings) >= 2:
             candidate_ids = self._auto_next_v2_candidate_ids(embeddings, current_id)
             if candidate_ids:
@@ -974,6 +983,7 @@ class PlaybackSession:
                         for video_id, score in scored
                     ]
                     scored.sort(key=lambda item: (-item[1], item[0]))
+                scores = dict(scored)
                 picks = [
                     video_id
                     for video_id, _score in diversify_scored(embeddings, scored)
@@ -1012,7 +1022,7 @@ class PlaybackSession:
                     duration=duration,
                 )
             )
-        self._auto_next_v2_cache = (cache_key, picks, tracks, excluded)
+        self._auto_next_v2_cache = (cache_key, picks, tracks, excluded, scores)
         return picks
 
     def _auto_next_v2_queue_tracks(self) -> list[PlaylistTrack]:
@@ -1188,6 +1198,35 @@ class PlaybackSession:
             )
         return not current if state == "toggle" else state == "on"
 
+    def _auto_next_v2_current_score(self, current_id: str) -> float | None:
+        """Cosine of the current track to the preference vector (display).
+
+        ``None`` when auto-next-v2 is off/not ready, the track has no
+        embedding, or there is no feedback-derived preference vector yet
+        (the no-feedback fallback would trivially score the track 1.0).
+        Cached per (cache version, track) — recomputing the Rocchio sums
+        on every status heartbeat would hammer the daemon loop.
+        """
+        if not current_id or not self._auto_next_v2_ready():
+            return None
+        key = (self._auto_next_v2_cache_version, current_id)
+        if self._current_score_cache is not None and (
+            self._current_score_cache[0] == key
+        ):
+            return self._current_score_cache[1]
+        score: float | None = None
+        engine = self._ensure_auto_next_v2_engine()
+        embeddings = self._auto_next_v2_store.all_embeddings(engine.model_id)
+        current_emb = embeddings.get(current_id)
+        if current_emb:
+            query = preference_vector(
+                embeddings, self._auto_next_v2_store.feedback_events()
+            )
+            if query is not None:
+                score = cosine(current_emb, query)
+        self._current_score_cache = (key, score)
+        return score
+
     def status(self) -> dict:
         """A JSON-serializable snapshot for IPC clients."""
         # Lazy idle eviction: the status heartbeat is the one periodic
@@ -1212,6 +1251,12 @@ class PlaybackSession:
                 "title": current.title,
                 "artists": list(current.artists),
                 "duration": current.duration,
+                "auto_next_v2_score": (
+                    round(score, 4)
+                    if (score := self._auto_next_v2_current_score(current.video_id))
+                    is not None
+                    else None
+                ),
             }
             if current is not None
             else None,
@@ -1260,6 +1305,7 @@ class PlaybackSession:
         original order — the same ranking :meth:`_next_auto_next_v2_track` plays
         from; otherwise the client's auto (watch/playlist) queue.
         """
+        scores: dict[str, float] = {}
         if self._downloads_context:
             source: list[PlaylistTrack | DownloadedTrack] = [
                 *self._next_queue,
@@ -1286,9 +1332,18 @@ class PlaybackSession:
                     and track.video_id not in excluded
                 ]
                 source = [*self._next_queue, *v2_queue, *rest]
+                scores = (
+                    self._auto_next_v2_cache[4]
+                    if self._auto_next_v2_cache is not None
+                    and len(self._auto_next_v2_cache) > 4
+                    else {}
+                )
             else:
                 source = [*self._next_queue, *self.client.queue]
-        return [self._queue_entry(track) for track in source]
+                scores = {}
+        return [
+            self._queue_entry(track, scores.get(track.video_id)) for track in source
+        ]
 
     def _downloads_up_next(self) -> list[DownloadedTrack]:
         """The remaining tracks of the active Downloads list.
@@ -1315,12 +1370,17 @@ class PlaybackSession:
         return tracks
 
     @staticmethod
-    def _queue_entry(track: PlaylistTrack | DownloadedTrack) -> dict:
+    def _queue_entry(
+        track: PlaylistTrack | DownloadedTrack, score: float | None = None
+    ) -> dict:
         return {
             "video_id": track.video_id,
             "title": track.title,
             "artists": list(track.artists),
             "duration": track.duration,
+            # Final auto-next-v2 ranking score for ranked candidates;
+            # None for manual/downloads/unembedded entries.
+            "score": round(score, 4) if isinstance(score, (int, float)) else None,
         }
 
     def close(self) -> None:

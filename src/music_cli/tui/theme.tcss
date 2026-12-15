@@ -455,6 +455,7 @@ Screen.-narrow #np-lyric {
 #np-loop,
 #np-auto,
 #np-auto-next-v2,
+#np-score,
 #np-rating {
     width: auto;
     margin-right: 1;
@@ -464,7 +465,8 @@ Screen.-narrow #np-lyric {
 
 #np-loop.on,
 #np-auto.on,
-#np-auto-next-v2.on {
+#np-auto-next-v2.on,
+#np-score.on {
     color: $accent-lighten-1;
 }
 
@@ -476,7 +478,8 @@ Screen.-narrow #np-lyric {
     color: $error;
 }
 
-#np-rating.hidden {
+#np-rating.hidden,
+#np-score.hidden {
     display: none;
 }
 

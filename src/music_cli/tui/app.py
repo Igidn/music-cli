@@ -288,7 +288,8 @@ class MusicTUI(App[None]):
         self._loop_enabled = False
         self._volume = 80
         self._muted = False
-        self._queue_video_ids: tuple[str, ...] = ()
+        # (video_id, score) signature per queue entry (see the refresh gate).
+        self._queue_video_ids: tuple[tuple[object, object], ...] = ()
         self._history_track_id: str | None = None
         self._lyrics_video_id: str | None = None
         # History-aware directional focus: maps widget_id -> {direction: origin_id}.
@@ -917,6 +918,13 @@ class MusicTUI(App[None]):
         rating = status.get("rating", self._rating)
         self._rating = rating if isinstance(rating, str) else None
         now_playing.set_rating(self._rating)
+        track_score = track.get("auto_next_v2_score") if track else None
+        now_playing.set_score(
+            track_score
+            if isinstance(track_score, (int, float))
+            and not isinstance(track_score, bool)
+            else None
+        )
         self._loop_enabled = bool(status.get("loop", self._loop_enabled))
         now_playing.set_modes(
             self._auto_next, self._loop_enabled, auto_next_v2=self._auto_next_v2
@@ -924,10 +932,14 @@ class MusicTUI(App[None]):
         self._refresh_queue_from_status(status.get("queue") or [])
 
     def _refresh_queue_from_status(self, queue: list[dict]) -> None:
-        ids = tuple(entry.get("video_id") for entry in queue)
-        if ids == self._queue_video_ids:
+        # Include scores in the signature: a re-rank that only changes
+        # scores (same order) must still repaint the panel.
+        signature = tuple(
+            (entry.get("video_id"), entry.get("score")) for entry in queue
+        )
+        if signature == self._queue_video_ids:
             return
-        self._queue_video_ids = ids
+        self._queue_video_ids = signature
         tracks = [self._queue_track(entry) for entry in queue]
         self.query_one(QueueList).set_tracks(tracks)
         self.query_one("#queue-count", Label).update(
@@ -936,11 +948,15 @@ class MusicTUI(App[None]):
 
     @staticmethod
     def _queue_track(entry: dict) -> PlaylistTrack:
+        score = entry.get("score")
         return PlaylistTrack(
             video_id=entry.get("video_id", ""),
             title=entry.get("title", "Unknown track"),
             artists=list(entry.get("artists") or []),
             duration=format_duration(entry.get("duration")),
+            score=score
+            if isinstance(score, (int, float)) and not isinstance(score, bool)
+            else None,
         )
 
     @on(ResultsTable.RowSelected)

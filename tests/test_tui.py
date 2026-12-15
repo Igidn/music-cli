@@ -2146,6 +2146,49 @@ def test_auto_next_v2_badges_follow_status(monkeypatch):
     _run(scenario())
 
 
+def test_score_badge_and_queue_scores_follow_status(monkeypatch):
+    from music_cli.tui.app import MusicTUI
+    from music_cli.tui.components.now_playing import NowPlaying
+    from music_cli.tui.components.queue_list import QueueList
+
+    install_daemon(monkeypatch)
+
+    async def scenario():
+        app = MusicTUI(make_client())
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _settle(pilot)
+            np = app.query_one(NowPlaying)
+
+            status = dict(STATUS)
+            status["track"] = {**status["track"], "auto_next_v2_score": 0.91}
+            status["queue"] = [
+                {
+                    "video_id": "q1",
+                    "title": "Queued Song",
+                    "artists": ["A"],
+                    "duration": "3:00",
+                    "score": 0.83,
+                }
+            ]
+            _push(app, status)
+            await pilot.pause(0.3)
+            badge = np.query_one("#np-score")
+            assert str(badge.content) == "v2 0.91"
+            assert badge.has_class("on")
+            queue_list = app.query_one(QueueList)
+            assert queue_list._tracks[0].score == 0.83
+            labels = [str(label.content) for label in queue_list.query("Label")]
+            assert any("v2 0.83" in text for text in labels)
+
+            # No score (v2 off / no feedback): badge hides again.
+            status = dict(status)
+            status["track"] = {**status["track"], "auto_next_v2_score": None}
+            _push(app, status)
+            assert badge.has_class("hidden")
+
+    _run(scenario())
+
+
 def test_like_dislike_actions_send_feedback(monkeypatch):
     from music_cli.tui.app import MusicTUI
 

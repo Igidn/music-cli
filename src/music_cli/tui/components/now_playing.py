@@ -49,6 +49,7 @@ class NowPlaying(Widget):
             yield Static("Loop", id="np-loop", classes="off")
             yield Static("Auto", id="np-auto", classes="off")
             yield Static("Auto-next v2", id="np-auto-next-v2", classes="off")
+            yield Static("", id="np-score", classes="hidden")
             yield Static("", id="np-volume")
             yield Static("--:-- / --:--", id="np-time")
         yield Waveform(id="np-waveform")
@@ -84,6 +85,7 @@ class NowPlaying(Widget):
             self._track_key = (title, subtitle)
             self._waveform_started = False
             self.set_rating(None)
+            self.set_score(None)
             self._lyrics = []
             self._lyric_index = 0
             self.query_one("#np-lyric", Static).update("♪ ♪ ♪")
@@ -111,6 +113,7 @@ class NowPlaying(Widget):
         self.query_one("#np-time", Static).update("--:-- / --:--")
         self.query_one("#np-lyric", Static).update("♪ ♪ ♪")
         self.set_rating(None)
+        self.set_score(None)
         self.query_one(Waveform).set_active(False)
         self._render_icon()
 
@@ -172,6 +175,20 @@ class NowPlaying(Widget):
         elif rating == "dislike":
             widget.update("✕ Disliked")
             widget.set_classes(("disliked",))
+        else:
+            widget.update("")
+            widget.set_classes(("hidden",))
+
+    def set_score(self, score: float | None) -> None:
+        """Show the auto-next-v2 preference score, e.g. ``v2 0.83``.
+
+        Permanent debug HUD: hidden only when there is no score (v2 off,
+        unembedded track, or no feedback yet).
+        """
+        widget = self.query_one("#np-score", Static)
+        if isinstance(score, (int, float)) and not isinstance(score, bool):
+            widget.update(f"v2 {score:.2f}")
+            widget.set_classes(("on",))
         else:
             widget.update("")
             widget.set_classes(("hidden",))
