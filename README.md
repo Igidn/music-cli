@@ -78,11 +78,10 @@ music-cli login
 | `Alt+←` / `Alt+→` | Seek ±5s |
 | `n` | Next track |
 | `Ctrl+n` | Queue selected track next |
-| `a` / `l` / `m` | Auto-next / Loop / Mute |
+| `a` / `l` / `m` | Auto-next (toggles auto-next-v2 while it's enabled) / Loop / Mute |
 | `+` / `-` | Volume |
 | `Ctrl+d` | Download current track |
 | `L` / `D` | Like / dislike current track |
-| `S` | Toggle auto-next-v2 (needs the downloaded model — see below) |
 | `q` | Quit, music keeps playing in the background |
 | `Ctrl+q` | Quit and stop playback |
 

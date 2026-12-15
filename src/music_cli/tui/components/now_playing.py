@@ -48,7 +48,6 @@ class NowPlaying(Widget):
             yield Static("", id="np-rating", classes="hidden")
             yield Static("Loop", id="np-loop", classes="off")
             yield Static("Auto", id="np-auto", classes="off")
-            yield Static("Auto-next v2", id="np-auto-next-v2", classes="off")
             yield Static("", id="np-score", classes="hidden")
             yield Static("", id="np-volume")
             yield Static("--:-- / --:--", id="np-time")
@@ -159,17 +158,17 @@ class NowPlaying(Widget):
         self, auto_next: bool, loop: bool, auto_next_v2: bool = False
     ) -> None:
         self.query_one("#np-loop", Static).set_classes(("on",) if loop else ("off",))
-        # Auto-next-v2 replaces classic auto-next: while it is on, the
-        # classic "Auto" badge is hidden so the bar shows a single mode
-        # instead of two competing "auto" indicators.
+        # One Auto button for both modes: auto-next-v2 replaces classic
+        # auto-next, so while v2 is enabled the same badge reads
+        # "Auto-next v2" (on); otherwise it is the classic Auto badge
+        # reflecting the classic switch.
         auto = self.query_one("#np-auto", Static)
         if auto_next_v2:
-            auto.set_classes(("hidden",))
+            auto.update("Auto-next v2")
+            auto.set_classes(("on",))
         else:
+            auto.update("Auto")
             auto.set_classes(("on",) if auto_next else ("off",))
-        self.query_one("#np-auto-next-v2", Static).set_classes(
-            ("on",) if auto_next_v2 else ("off",)
-        )
 
     def set_rating(self, rating: str | None) -> None:
         """Show ♥ Liked / ✕ Disliked for the current track; hidden if unrated."""

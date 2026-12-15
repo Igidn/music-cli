@@ -169,7 +169,6 @@ class MainScreen(Screen[None]):
         "ctrl+d",
         "L",
         "D",
-        "S",
         "left",
         "right",
         "q",
@@ -235,7 +234,6 @@ class MusicTUI(App[None]):
         Binding("ctrl+d", "download_track", "Download track"),
         Binding("L", "like_track", "Like"),
         Binding("D", "dislike_track", "Dislike"),
-        Binding("S", "toggle_auto_next_v2", "Auto-next v2"),
         Binding("q", "detach", "Quit"),
         Binding("ctrl+q", "quit", "Quit & stop", priority=True),
         Binding("escape", "focus_results", show=False),
@@ -1354,30 +1352,26 @@ class MusicTUI(App[None]):
         )
 
     def action_toggle_auto_next(self) -> None:
-        self.state_worker({"cmd": "auto_next", "state": "toggle"})
+        """Toggle the one Auto control (``a``), whichever mode is active.
+
+        Auto-next-v2 replaces classic auto-next and the two modes are never
+        both in play, so there is a single Auto button/key: while v2 is
+        enabled it toggles v2 off (via the shared setting + a daemon
+        ``auto_next_v2_reload``); otherwise it toggles the classic switch.
+        V2 is enabled from the CLI (``music-cli auto-next-v2 enable``),
+        never turned on from here.
+        """
+        if self._auto_next_v2:
+            self._settings_store.set(SETTING_AUTO_NEXT_V2, False)
+            self.state_worker({"cmd": "auto_next_v2_reload"})
+        else:
+            self.state_worker({"cmd": "auto_next", "state": "toggle"})
 
     def action_like_track(self) -> None:
         self.state_worker({"cmd": "feedback", "kind": "like"})
 
     def action_dislike_track(self) -> None:
         self.state_worker({"cmd": "feedback", "kind": "dislike"})
-
-    def action_toggle_auto_next_v2(self) -> None:
-        """Toggle auto-next-v2 via the shared setting + a daemon auto_next_v2_reload.
-
-        Turning it on needs the downloaded model (``music-cli auto-next-v2
-        enable`` does that); turning it off always works immediately.
-        """
-        if not self._auto_next_v2:
-            from music_cli.auto_next_v2.model import model_is_downloaded
-
-            if not self._auto_next_v2_ready and not model_is_downloaded():
-                self.set_status(
-                    "Auto-next v2 model not downloaded — run `music-cli auto-next-v2 enable`"
-                )
-                return
-        self._settings_store.set(SETTING_AUTO_NEXT_V2, not self._auto_next_v2)
-        self.state_worker({"cmd": "auto_next_v2_reload"})
 
     def action_toggle_loop(self) -> None:
         self.state_worker({"cmd": "loop", "state": "toggle"})

@@ -2102,10 +2102,12 @@ def test_auto_next_v2_bindings_exist():
     from music_cli.tui.app import MusicTUI
 
     keys = {binding.key for binding in MusicTUI.BINDINGS}
-    assert {"L", "D", "S"} <= keys
+    assert {"L", "D", "a"} <= keys
+    # One Auto key for both modes: no separate v2 key any more.
+    assert "S" not in keys
     assert callable(MusicTUI.action_like_track)
     assert callable(MusicTUI.action_dislike_track)
-    assert callable(MusicTUI.action_toggle_auto_next_v2)
+    assert callable(MusicTUI.action_toggle_auto_next)
 
 
 def test_auto_next_v2_badges_follow_status(monkeypatch):
@@ -2125,13 +2127,11 @@ def test_auto_next_v2_badges_follow_status(monkeypatch):
             status["auto_next_v2_ready"] = True
             status["rating"] = "like"
             _push(app, status)
-            assert np.query_one("#np-auto-next-v2").has_class("on")
-            # v2 replaces classic auto-next in the bar: the plain "Auto"
-            # badge is hidden while v2 is on, even though the classic
-            # switch underneath is on.
+            # One Auto button for both modes: while v2 is enabled it reads
+            # "Auto-next v2" (on) instead of the classic "Auto" badge.
             auto = np.query_one("#np-auto")
-            assert auto.has_class("hidden")
-            assert not auto.has_class("on")
+            assert str(auto.content) == "Auto-next v2"
+            assert auto.has_class("on")
             rating = np.query_one("#np-rating")
             assert str(rating.content) == "♥ Liked"
             assert rating.has_class("liked")
@@ -2149,12 +2149,14 @@ def test_auto_next_v2_badges_follow_status(monkeypatch):
             _push(app, status)
             assert rating.has_class("hidden")
 
-            # Turning v2 back off brings the classic "Auto" badge back.
+            # Turning v2 back off brings the classic "Auto" badge back
+            # (STATUS carries the classic switch on).
             status = dict(status)
             status["auto_next_v2"] = False
             _push(app, status)
-            assert np.query_one("#np-auto").has_class("on")
-            assert np.query_one("#np-auto-next-v2").has_class("off")
+            auto = np.query_one("#np-auto")
+            assert str(auto.content) == "Auto"
+            assert auto.has_class("on")
 
     _run(scenario())
 
@@ -2223,29 +2225,10 @@ def test_like_dislike_actions_send_feedback(monkeypatch):
     _run(scenario())
 
 
-def test_toggle_auto_next_v2_without_model_shows_enable_hint(monkeypatch):
-    from music_cli.tui.app import MusicTUI
-    from music_cli.tui.components.now_playing import NowPlaying
-
-    fake = install_daemon(monkeypatch)
-    monkeypatch.setattr(
-        "music_cli.auto_next_v2.model.model_is_downloaded", lambda: False
-    )
-
-    async def scenario():
-        app = MusicTUI(make_client())
-        async with app.run_test(size=(120, 40)) as pilot:
-            await _settle(pilot)
-            app.action_toggle_auto_next_v2()
-            await _settle(pilot)
-            assert not [r for r in fake.requests if r["cmd"] == "auto_next_v2_reload"]
-            status_text = str(app.query_one(NowPlaying).query_one("#np-status").content)
-            assert "auto-next-v2 enable" in status_text
-
-    _run(scenario())
-
-
-def test_toggle_auto_next_v2_with_model_flips_setting_and_reloads(monkeypatch):
+def test_auto_key_toggles_v2_off_when_v2_enabled(monkeypatch):
+    """The single Auto key (``a``) operates whichever mode is active: while
+    v2 is enabled it turns v2 off (setting flip + daemon reload) and does
+    not touch the classic switch. V2 is enabled from the CLI, never here."""
     from music_cli.storage.state import SETTING_AUTO_NEXT_V2, SettingsStore
     from music_cli.tui.app import MusicTUI
 
@@ -2256,14 +2239,16 @@ def test_toggle_auto_next_v2_with_model_flips_setting_and_reloads(monkeypatch):
         async with app.run_test(size=(120, 40)) as pilot:
             await _settle(pilot)
             status = dict(STATUS)
+            status["auto_next_v2"] = True
             status["auto_next_v2_ready"] = True  # daemon says the model is present
             _push(app, status)
-            app.action_toggle_auto_next_v2()
+            app.action_toggle_auto_next()
             await _settle(pilot)
             assert {"cmd": "auto_next_v2_reload"} in fake.requests
+            assert not [r for r in fake.requests if r["cmd"] == "auto_next"]
             store = SettingsStore()
             try:
-                assert store.get_bool(SETTING_AUTO_NEXT_V2) is True
+                assert store.get_bool(SETTING_AUTO_NEXT_V2) is False
             finally:
                 store.close()
 
