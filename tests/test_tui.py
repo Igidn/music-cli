@@ -1324,6 +1324,11 @@ def test_mode_toggles_send_ipc(monkeypatch):
     from music_cli.tui.app import MusicTUI
     from music_cli.tui.components.now_playing import NowPlaying
 
+    # Classic toggles: no v2 model on this machine, so the Auto control
+    # must stay on the classic switch regardless of the real filesystem.
+    monkeypatch.setattr(
+        "music_cli.auto_next_v2.model.model_is_downloaded", lambda: False
+    )
     fake = install_daemon(monkeypatch)
 
     async def scenario():
@@ -2269,6 +2274,145 @@ def test_auto_key_toggles_v2_off_when_v2_enabled(monkeypatch):
             reloads = [r for r in fake.requests if r["cmd"] == "auto_next_v2_reload"]
             assert len(reloads) == 2
             assert not [r for r in fake.requests if r["cmd"] == "auto_next"]
+
+    _run(scenario())
+
+
+def test_auto_key_reenables_v2_on_cold_start_when_model_downloaded(monkeypatch):
+    """Cold start: v2 was enabled in an earlier session, then turned off.
+
+    A fresh TUI session starts with ``_auto_v2_mode=False``, but the model
+    is still downloaded, so pressing ``a`` must claim the control for v2
+    (persisting the setting and reloading in the daemon) instead of
+    toggling the classic switch.
+    """
+    from music_cli.storage.state import SETTING_AUTO_NEXT_V2, SettingsStore
+    from music_cli.tui.app import MusicTUI
+    from music_cli.tui.components.now_playing import NowPlaying
+
+    monkeypatch.setattr(
+        "music_cli.auto_next_v2.model.model_is_downloaded", lambda: True
+    )
+    fake = install_daemon(monkeypatch)
+
+    def stored_v2() -> bool:
+        store = SettingsStore()
+        try:
+            return store.get_bool(SETTING_AUTO_NEXT_V2)
+        finally:
+            store.close()
+
+    async def scenario():
+        app = MusicTUI(make_client())
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _settle(pilot)
+            assert stored_v2() is False
+            assert app._auto_v2_mode is False
+
+            status = dict(STATUS)
+            status["auto_next"] = False
+            status["auto_next_v2"] = False
+            status["auto_next_v2_ready"] = False
+            _push(app, status)
+            assert app._auto_v2_mode is False  # nothing has claimed v2 yet
+
+            app.action_toggle_auto_next()
+            await _settle(pilot)
+            assert app._auto_v2_mode is True
+            assert stored_v2() is True
+            reloads = [r for r in fake.requests if r["cmd"] == "auto_next_v2_reload"]
+            assert reloads == [{"cmd": "auto_next_v2_reload"}]
+            assert not [r for r in fake.requests if r["cmd"] == "auto_next"]
+
+            # The daemon confirms v2 on (classic still off): the button is v2's.
+            status = dict(status)
+            status["auto_next_v2"] = True
+            _push(app, status)
+            auto = app.query_one(NowPlaying).query_one("#np-auto")
+            assert str(auto.content) == "Auto-next v2"
+            assert auto.has_class("on")
+
+    _run(scenario())
+
+
+def test_auto_key_toggles_classic_when_v2_never_set_up(monkeypatch):
+    """No downloaded model and no v2 session: ``a`` stays the classic toggle."""
+    from music_cli.tui.app import MusicTUI
+
+    monkeypatch.setattr(
+        "music_cli.auto_next_v2.model.model_is_downloaded", lambda: False
+    )
+    fake = install_daemon(monkeypatch)
+
+    async def scenario():
+        app = MusicTUI(make_client())
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _settle(pilot)
+            status = dict(STATUS)
+            status["auto_next_v2"] = False
+            status["auto_next_v2_ready"] = False
+            _push(app, status)
+            assert app._auto_v2_mode is False
+
+            app.action_toggle_auto_next()
+            await _settle(pilot)
+            assert {"cmd": "auto_next", "state": "toggle"} in fake.requests
+            assert not [r for r in fake.requests if r["cmd"] == "auto_next_v2_reload"]
+            assert app._auto_v2_mode is False
+
+    _run(scenario())
+
+
+def test_auto_next_v2_reload_reply_updates_classic_switch(monkeypatch):
+    """A reload reply's ``auto_next`` key syncs the classic switch in the TUI.
+
+    The daemon turns the classic switch off when v2 is enabled and reports
+    it back on the reload reply; the TUI must reflect it while keeping the
+    sticky v2 badge.
+    """
+    from types import SimpleNamespace
+
+    from textual.worker import WorkerState
+
+    from music_cli.tui.app import MusicTUI
+    from music_cli.tui.components.now_playing import NowPlaying
+
+    install_daemon(monkeypatch)
+
+    async def scenario():
+        app = MusicTUI(make_client())
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _settle(pilot)
+            status = dict(STATUS)
+            status["auto_next_v2"] = True
+            status["auto_next_v2_ready"] = True
+            _push(app, status)
+            assert app._auto_v2_mode is True
+            assert app._auto_next is True
+
+            worker = SimpleNamespace(
+                state=WorkerState.SUCCESS,
+                result={
+                    "ok": True,
+                    "data": {
+                        "enabled": False,
+                        "model_ready": True,
+                        "indexed": 0,
+                        "auto_next": False,
+                    },
+                },
+                error=None,
+            )
+            app._on_state_finished(worker)
+
+            assert app._auto_next is False
+            assert app._auto_next_v2 is False
+            # The button stays v2's for the rest of the session, just off.
+            assert app._auto_v2_mode is True
+            auto = app.query_one(NowPlaying).query_one("#np-auto")
+            assert str(auto.content) == "Auto-next v2"
+            assert auto.has_class("off")
+            assert not auto.has_class("on")
 
     _run(scenario())
 

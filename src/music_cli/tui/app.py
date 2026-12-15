@@ -821,9 +821,13 @@ class MusicTUI(App[None]):
                 message += " — auto-next-v2 is off, enable with `music-cli auto-next-v2 enable`"
             self.set_status(message)
         if "enabled" in data and "model_ready" in data:
-            # auto_next_v2_reload reply: {enabled, model_ready, indexed}
+            # auto_next_v2_reload reply: {enabled, model_ready, indexed,
+            # auto_next?} — the daemon also reports the classic switch,
+            # which it turns off when v2 is enabled.
             self._auto_next_v2 = bool(data["enabled"])
             self._auto_next_v2_ready = bool(data["model_ready"])
+            if "auto_next" in data:
+                self._auto_next = bool(data["auto_next"])
             if self._auto_next_v2:
                 self._auto_v2_mode = True
             now_playing.set_modes(
@@ -1380,17 +1384,26 @@ class MusicTUI(App[None]):
         mode is sticky for the session (see ``_auto_v2_mode``): once v2 has
         been enabled — from the CLI (``music-cli auto-next-v2 enable``) —
         ``a`` toggles v2 on/off and the button stays "Auto-next v2" even
-        while off; before that it toggles the classic switch.
+        while off. A downloaded v2 model also claims the control on a cold
+        start (v2 enabled in an earlier session, then turned off), so
+        there is always a TUI way back to v2; only before v2 has ever been
+        set up does ``a`` toggle the classic switch.
         """
-        if self._auto_v2_mode:
-            if not self._auto_next_v2 and not self._auto_next_v2_ready:
-                from music_cli.auto_next_v2.model import model_is_downloaded
+        from music_cli.auto_next_v2.model import model_is_downloaded
 
-                if not model_is_downloaded():
-                    self.set_status(
-                        "Auto-next v2 model not downloaded — run `music-cli auto-next-v2 enable`"
-                    )
-                    return
+        model_downloaded = model_is_downloaded()
+        if self._auto_v2_mode or model_downloaded:
+            if (
+                self._auto_v2_mode
+                and not self._auto_next_v2
+                and not self._auto_next_v2_ready
+                and not model_downloaded
+            ):
+                self.set_status(
+                    "Auto-next v2 model not downloaded — run `music-cli auto-next-v2 enable`"
+                )
+                return
+            self._auto_v2_mode = True
             self._settings_store.set(SETTING_AUTO_NEXT_V2, not self._auto_next_v2)
             self.state_worker({"cmd": "auto_next_v2_reload"})
         else:
