@@ -5,11 +5,18 @@ with synthetic vectors. The session assembles the inputs (embeddings,
 feedback events, latest ratings, recently played ids) from the auto-next-v2 store
 and asks :func:`rank_candidates` / :func:`pick_auto_next_v2` for a winner.
 
-Preference model (Rocchio relevance feedback): explicit likes/dislikes are
-weight-1.0 exemplars, natural completions are weak positives that decay
-with a 30-day half-life, early skips are weak negatives that decay with a
-7-day half-life. With no usable feedback the query falls back to the last
-played track's embedding, i.e. "radio off this track, by sound".
+Preference model: the query vector is built from **positives only**
+(explicit likes at weight 1.0, natural completions at a decaying 0.5).
+Dislikes and skips deliberately do not enter the vector — with several
+similar dislikes they can rotate it away from the whole liked cluster
+(the reported negative-score-for-a-liked-track bug). Negatives act at
+candidate level instead: a soft penalty plus the hard dislike filter in
+:func:`rank_candidates`. With no usable positive feedback the query falls
+back to the last played track's embedding, i.e. "radio off this track, by
+sound". Explicitly liked candidates are protected from the negative
+penalties and the hard filter (an explicit like outranks inferred
+similarity to a disliked track); the recent-play fatigue penalty still
+applies to them.
 
 :func:`rank_candidates` scores a (session-restricted) candidate pool; the
 session restricts candidates to the current YouTube queue plus liked
@@ -25,12 +32,10 @@ import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
-# Feedback weights (spec decision 5).
+# Feedback weights (spec decision 5). Only positives enter the preference
+# vector; dislikes/skips are candidate-level penalties (see NEGATIVE_PENALTY).
 LIKE_WEIGHT = 1.0
-DISLIKE_WEIGHT = 1.0
 COMPLETE_WEIGHT = 0.5
-SKIP_WEIGHT = 0.5
-SKIP_HALF_LIFE_SECONDS = 7 * 24 * 3600.0
 COMPLETE_HALF_LIFE_SECONDS = 30 * 24 * 3600.0
 
 # Scoring knobs (spec decision 7).
@@ -106,10 +111,6 @@ def _decayed_weight(
     return weight * 0.5 ** (age / half_life_seconds)
 
 
-def _skip_weight(created_at: float, now: float) -> float:
-    return _decayed_weight(SKIP_WEIGHT, SKIP_HALF_LIFE_SECONDS, created_at, now)
-
-
 def _complete_weight(created_at: float, now: float) -> float:
     return _decayed_weight(COMPLETE_WEIGHT, COMPLETE_HALF_LIFE_SECONDS, created_at, now)
 
@@ -132,14 +133,14 @@ def preference_vector(
     fallback_video_id: str = "",
     now: float | None = None,
 ) -> tuple[float, ...] | None:
-    """Rocchio query vector: normalize(sum(w*pos) - sum(w*neg)).
+    """Positive-only query vector: normalize(sum(w*pos)).
 
-    Explicit ratings contribute at full weight (no decay), completions at a
-    decaying :data:`COMPLETE_WEIGHT` (30-day half-life), skips at a decaying
-    :data:`SKIP_WEIGHT` (7-day half-life). Tracks
-    without an embedding are ignored. Returns ``None`` when nothing usable
-    remains (no feedback exemplars and no fallback embedding), or when the
-    weighted sum cancels out to (near) zero.
+    Latest explicit likes contribute at full weight (no decay), completions
+    at a decaying :data:`COMPLETE_WEIGHT` (30-day half-life). Dislikes and
+    skips are ignored here by design (see the module docstring) — they act
+    as candidate-level penalties in :func:`rank_candidates`. Tracks without
+    an embedding are ignored. Returns ``None`` when there are no usable
+    positives and no fallback embedding.
     """
     now = time.time() if now is None else now
     event_list = list(events)
@@ -159,12 +160,11 @@ def preference_vector(
             totals[i] += weight * value
 
     for video_id, rating in ratings.items():
-        add(video_id, LIKE_WEIGHT if rating == "like" else -DISLIKE_WEIGHT)
+        if rating == "like":
+            add(video_id, LIKE_WEIGHT)
     for event in event_list:
         if event.kind == "complete":
             add(event.video_id, _complete_weight(event.created_at, now))
-        elif event.kind == "skip":
-            add(event.video_id, -_skip_weight(event.created_at, now))
 
     if totals is not None:
         norm = math.sqrt(sum(x * x for x in totals))
@@ -193,11 +193,17 @@ def rank_candidates(
     """Score candidates, best first.
 
     ``score = cos(c, q) - alpha*max_j cos(c, neg_j) - beta*max_k cos(c, recent_k)``.
-    Exact-id dislikes are always excluded, as is any candidate whose cosine
-    to an explicit dislike exceeds ``dislike_threshold`` (the conservative
-    hard filter). ``negative_video_ids`` are soft negatives (skips) that only
-    attract the alpha penalty. Returns ``(video_id, score)`` pairs sorted by
-    descending score, ties broken by video id for determinism.
+    Negative exemplars are the ``negative_video_ids`` passed in (skips)
+    **plus** every explicit dislike resolved from ``ratings`` — both attract
+    the alpha penalty. Exact-id dislikes are always excluded, as is any
+    other candidate whose cosine to an explicit dislike exceeds
+    ``dislike_threshold`` (the conservative hard filter).
+
+    Explicit-like protection: a candidate whose latest rating is ``like``
+    is exempt from the hard filter and the alpha penalty — an explicit
+    like outranks inferred similarity to a disliked/skipped track. The
+    recent-play penalty still applies. Returns ``(video_id, score)`` pairs
+    sorted by descending score, ties broken by video id for determinism.
 
     ``candidate_ids=None`` scores every embedding (the original pool);
     otherwise only those ids are scored, while dislike/negative/recent
@@ -207,11 +213,13 @@ def rank_candidates(
     """
     ratings = ratings or {}
     disliked_ids = {vid for vid, rating in ratings.items() if rating == "dislike"}
+    liked_ids = {vid for vid, rating in ratings.items() if rating == "like"}
     dislike_vectors = [embeddings[vid] for vid in disliked_ids if vid in embeddings]
+    # Soft negatives = passed-in exemplars (skips) plus explicit dislikes.
     negative_vectors = [
         embeddings[vid]
-        for vid in _unique_ids(negative_video_ids)
-        if vid in embeddings and vid not in disliked_ids
+        for vid in _unique_ids([*negative_video_ids, *disliked_ids])
+        if vid in embeddings
     ]
     recent_vectors = [embeddings[vid] for vid in recent_video_ids if vid in embeddings]
     if candidate_ids is None:
@@ -223,12 +231,13 @@ def rank_candidates(
         vector = embeddings[video_id]
         if video_id == current_video_id or video_id in disliked_ids:
             continue
-        if any(
+        protected = video_id in liked_ids
+        if not protected and any(
             cosine(vector, dislike) > dislike_threshold for dislike in dislike_vectors
         ):
             continue
         score = cosine(vector, query)
-        if negative_vectors:
+        if not protected and negative_vectors:
             score -= negative_penalty * max(
                 cosine(vector, neg) for neg in negative_vectors
             )
@@ -300,7 +309,8 @@ def scored_auto_next_v2_picks(
 
     The session needs the scores themselves so it can subtract its
     same-artist penalty and re-sort before diversifying. Skip exemplar ids
-    are de-duplicated (order-stable) before they feed the soft penalty.
+    are de-duplicated (order-stable) before they feed the soft penalty;
+    dislikes join them inside :func:`rank_candidates` via the ratings.
     """
     event_list = list(events)
     query = preference_vector(
@@ -335,11 +345,13 @@ def pick_auto_next_v2(
 ) -> str | None:
     """The full pipeline: preference vector, then ranked candidates.
 
-    Skip exemplars feed both the preference vector (decaying negatives) and
-    the soft alpha penalty above. Returns ``None`` when no candidate survives
-    filtering — the caller then falls back to the classic queue. Diversity
-    re-ranking never changes the winner (the greedy first pick is the top
-    raw score), so the scored head is enough here.
+    The preference vector itself is positives-only; skip and dislike
+    exemplars act through the candidate-level alpha penalty (and the
+    dislike hard filter) in :func:`rank_candidates`. Returns ``None`` when
+    no candidate survives filtering — the caller then falls back to the
+    classic queue. Diversity re-ranking never changes the winner (the
+    greedy first pick is the top raw score), so the scored head is enough
+    here.
     """
     ranked = scored_auto_next_v2_picks(
         embeddings,

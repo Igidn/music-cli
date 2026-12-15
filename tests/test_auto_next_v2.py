@@ -70,11 +70,27 @@ class TestPreferenceVector:
         query = preference_vector(embeddings, [event("liked", "like")], now=NOW)
         assert query == pytest.approx((1.0, 0.0))
 
-    def test_dislike_pushes_query_away(self):
+    def test_dislike_does_not_move_query(self):
+        # Positives-only preference vector: dislikes act at candidate
+        # level, never by rotating the query (the negative-score bug).
         embeddings = {"hated": (1.0, 0.0), "liked": (0.0, 1.0)}
         events = [event("liked", "like"), event("hated", "dislike")]
         query = preference_vector(embeddings, events, now=NOW)
-        assert query[0] < 0 < query[1]
+        assert query == pytest.approx((0.0, 1.0))
+        assert (
+            preference_vector(embeddings, [event("hated", "dislike")], now=NOW) is None
+        )
+
+    def test_liked_track_stays_positive_despite_many_similar_dislikes(self):
+        # Regression: five near-identical dislikes must not flip the
+        # preference vector away from the liked track they resemble.
+        embeddings = {"liked": (1.0, 0.0)}
+        events = [event("liked", "like")]
+        for i in range(5):
+            embeddings[f"hated{i}"] = (0.99, 0.141)
+            events.append(event(f"hated{i}", "dislike"))
+        query = preference_vector(embeddings, events, now=NOW)
+        assert cosine(embeddings["liked"], query) > 0.9
 
     def test_no_feedback_falls_back_to_last_track(self):
         embeddings = {"cur": (0.0, 2.0)}
@@ -85,31 +101,21 @@ class TestPreferenceVector:
         assert preference_vector({"cur": (1.0, 0.0)}, [], now=NOW) is None
         assert preference_vector({}, [], fallback_video_id="cur", now=NOW) is None
 
-    def test_old_skip_decays_away(self):
-        embeddings = {"skipped": (1.0, 0.0)}
-        fresh = preference_vector(
-            embeddings, [event("skipped", "skip", at=NOW)], now=NOW
-        )
-        # A fresh skip alone is a pure negative with no anchor; a 70-day-old
-        # skip contributes ~10 half-lives less. Compare magnitudes via a
-        # liked anchor below.
+    def test_skip_does_not_move_query(self):
+        # Skips are candidate-level penalties now; the vector itself is
+        # positives-only regardless of skip age.
         anchored = {"skipped": (1.0, 0.0), "liked": (0.0, 1.0)}
-        fresh_q = preference_vector(
-            anchored,
-            [event("liked", "like"), event("skipped", "skip", at=NOW)],
-            now=NOW,
+        for at in (NOW, NOW - 70 * 24 * 3600):
+            query = preference_vector(
+                anchored,
+                [event("liked", "like"), event("skipped", "skip", at=at)],
+                now=NOW,
+            )
+            assert query == pytest.approx((0.0, 1.0))
+        assert (
+            preference_vector(anchored, [event("skipped", "skip", at=NOW)], now=NOW)
+            is None
         )
-        old_q = preference_vector(
-            anchored,
-            [
-                event("liked", "like"),
-                event("skipped", "skip", at=NOW - 70 * 24 * 3600),
-            ],
-            now=NOW,
-        )
-        assert fresh is None or fresh[0] < 0  # pure negative, no anchor
-        assert old_q[0] > -0.05  # decayed: barely moves the query off liked
-        assert fresh_q[0] < old_q[0] - 0.2  # fresh skip moves it much more
 
     def test_complete_is_a_weak_positive(self):
         embeddings = {"done": (1.0, 0.0), "liked": (0.0, 1.0)}
@@ -164,6 +170,32 @@ class TestRanking:
         assert "hated-twin" not in ids  # exact dislike
         assert "similar" not in ids  # cos > 0.9 to the dislike: hard filter
         assert ids == ["different"]
+
+    def test_dislike_soft_penalty_demotes_similar_candidate(self):
+        # Below the hard threshold a disliked neighbour still costs the
+        # alpha penalty: "similar" beats "clean" on cos-to-query alone
+        # (.95 > .85) but sits much closer to the dislike (.82 vs .09).
+        embeddings = {
+            "hated": (0.6, 0.8),
+            "similar": (0.95, 0.3122),
+            "clean": (0.85, -0.5268),
+        }
+        ranked = rank_candidates(embeddings, (1.0, 0.0), ratings={"hated": "dislike"})
+        assert ranked[0][0] == "clean"
+        assert ranked[1][0] == "similar"
+
+    def test_liked_candidate_protected_from_negative_penalties(self):
+        # Explicit-like protection: a liked candidate is exempt from both
+        # the hard dislike filter (cos > 0.9 here) and the soft penalty.
+        embeddings = {"fav": (0.9, 0.4359), "hated": (0.95, 0.05)}
+        ranked = rank_candidates(
+            embeddings,
+            (1.0, 0.0),
+            ratings={"fav": "like", "hated": "dislike"},
+            negative_video_ids=["hated"],
+        )
+        scores = dict(ranked)
+        assert scores["fav"] == pytest.approx(0.9, abs=1e-3)
 
     def test_recent_penalty_demotes_repeat(self):
         # a and b sit symmetrically around the query: equally similar to it,
