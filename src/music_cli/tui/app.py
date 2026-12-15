@@ -282,6 +282,11 @@ class MusicTUI(App[None]):
         self._auto_next = True
         self._auto_next_v2 = False
         self._auto_next_v2_ready = False
+        # Sticky for the session: once v2 has been enabled (from the CLI),
+        # the single Auto button/key belongs to v2 for the rest of the
+        # session — toggling v2 off shows a greyed "Auto-next v2" button
+        # rather than reverting the button to classic "Auto".
+        self._auto_v2_mode = False
         self._rating: str | None = None
         self._loop_enabled = False
         self._volume = 80
@@ -788,12 +793,18 @@ class MusicTUI(App[None]):
         if "auto_next" in data:
             self._auto_next = bool(data["auto_next"])
             now_playing.set_modes(
-                self._auto_next, self._loop_enabled, auto_next_v2=self._auto_next_v2
+                self._auto_next,
+                self._loop_enabled,
+                auto_next_v2=self._auto_next_v2,
+                auto_v2_mode=self._auto_v2_mode,
             )
         if "loop" in data:
             self._loop_enabled = bool(data["loop"])
             now_playing.set_modes(
-                self._auto_next, self._loop_enabled, auto_next_v2=self._auto_next_v2
+                self._auto_next,
+                self._loop_enabled,
+                auto_next_v2=self._auto_next_v2,
+                auto_v2_mode=self._auto_v2_mode,
             )
         if "rating" in data or "auto_next_v2_enabled" in data:
             # feedback reply: {video_id, rating, auto_next_v2_enabled}
@@ -813,8 +824,13 @@ class MusicTUI(App[None]):
             # auto_next_v2_reload reply: {enabled, model_ready, indexed}
             self._auto_next_v2 = bool(data["enabled"])
             self._auto_next_v2_ready = bool(data["model_ready"])
+            if self._auto_next_v2:
+                self._auto_v2_mode = True
             now_playing.set_modes(
-                self._auto_next, self._loop_enabled, auto_next_v2=self._auto_next_v2
+                self._auto_next,
+                self._loop_enabled,
+                auto_next_v2=self._auto_next_v2,
+                auto_v2_mode=self._auto_v2_mode,
             )
             self.set_status(
                 "Auto-next v2 on" if self._auto_next_v2 else "Auto-next v2 off"
@@ -913,6 +929,8 @@ class MusicTUI(App[None]):
         self._auto_next_v2_ready = bool(
             status.get("auto_next_v2_ready", self._auto_next_v2_ready)
         )
+        if self._auto_next_v2:
+            self._auto_v2_mode = True
         rating = status.get("rating", self._rating)
         self._rating = rating if isinstance(rating, str) else None
         now_playing.set_rating(self._rating)
@@ -925,7 +943,10 @@ class MusicTUI(App[None]):
         )
         self._loop_enabled = bool(status.get("loop", self._loop_enabled))
         now_playing.set_modes(
-            self._auto_next, self._loop_enabled, auto_next_v2=self._auto_next_v2
+            self._auto_next,
+            self._loop_enabled,
+            auto_next_v2=self._auto_next_v2,
+            auto_v2_mode=self._auto_v2_mode,
         )
         self._refresh_queue_from_status(status.get("queue") or [])
 
@@ -1355,14 +1376,22 @@ class MusicTUI(App[None]):
         """Toggle the one Auto control (``a``), whichever mode is active.
 
         Auto-next-v2 replaces classic auto-next and the two modes are never
-        both in play, so there is a single Auto button/key: while v2 is
-        enabled it toggles v2 off (via the shared setting + a daemon
-        ``auto_next_v2_reload``); otherwise it toggles the classic switch.
-        V2 is enabled from the CLI (``music-cli auto-next-v2 enable``),
-        never turned on from here.
+        both in play, so there is a single Auto button/key. The button's
+        mode is sticky for the session (see ``_auto_v2_mode``): once v2 has
+        been enabled — from the CLI (``music-cli auto-next-v2 enable``) —
+        ``a`` toggles v2 on/off and the button stays "Auto-next v2" even
+        while off; before that it toggles the classic switch.
         """
-        if self._auto_next_v2:
-            self._settings_store.set(SETTING_AUTO_NEXT_V2, False)
+        if self._auto_v2_mode:
+            if not self._auto_next_v2 and not self._auto_next_v2_ready:
+                from music_cli.auto_next_v2.model import model_is_downloaded
+
+                if not model_is_downloaded():
+                    self.set_status(
+                        "Auto-next v2 model not downloaded — run `music-cli auto-next-v2 enable`"
+                    )
+                    return
+            self._settings_store.set(SETTING_AUTO_NEXT_V2, not self._auto_next_v2)
             self.state_worker({"cmd": "auto_next_v2_reload"})
         else:
             self.state_worker({"cmd": "auto_next", "state": "toggle"})

@@ -155,17 +155,23 @@ class NowPlaying(Widget):
         self.query_one("#np-volume", Static).update(text)
 
     def set_modes(
-        self, auto_next: bool, loop: bool, auto_next_v2: bool = False
+        self,
+        auto_next: bool,
+        loop: bool,
+        auto_next_v2: bool = False,
+        auto_v2_mode: bool = False,
     ) -> None:
         self.query_one("#np-loop", Static).set_classes(("on",) if loop else ("off",))
         # One Auto button for both modes: auto-next-v2 replaces classic
-        # auto-next, so while v2 is enabled the same badge reads
-        # "Auto-next v2" (on); otherwise it is the classic Auto badge
-        # reflecting the classic switch.
+        # auto-next. While v2 mode is active (sticky for the TUI session
+        # once v2 has been enabled) the badge reads "Auto-next v2" and
+        # reflects the v2 switch — including greyed off when v2 is toggled
+        # off, never reverting to the classic "Auto" badge. Otherwise it
+        # is the classic Auto badge reflecting the classic switch.
         auto = self.query_one("#np-auto", Static)
-        if auto_next_v2:
+        if auto_v2_mode:
             auto.update("Auto-next v2")
-            auto.set_classes(("on",))
+            auto.set_classes(("on",) if auto_next_v2 else ("off",))
         else:
             auto.update("Auto")
             auto.set_classes(("on",) if auto_next else ("off",))
