@@ -10,6 +10,7 @@ import array
 import shutil
 import sqlite3
 import sys
+import time
 import types
 import wave
 from typing import ClassVar
@@ -17,7 +18,7 @@ from typing import ClassVar
 import pytest
 
 from music_cli.auto_next_v2 import model as auto_next_v2_model
-from music_cli.auto_next_v2.engine import backfill_embeddings
+from music_cli.auto_next_v2.engine import AutoNextV2Engine, backfill_embeddings
 from music_cli.auto_next_v2.rank import (
     FeedbackEvent,
     cosine,
@@ -347,6 +348,48 @@ class TestModelPlumbing:
             lambda name: None if name == "torch" else object(),
         )
         assert auto_next_v2_model.missing_auto_next_v2_dependencies() == ["torch"]
+
+
+class TestIdleUnload:
+    def test_clap_embedder_unloads_after_idle(self, tmp_path):
+        embedder = auto_next_v2_model.ClapEmbedder(tmp_path)
+        embedder._model = object()
+        embedder._last_used_at = time.monotonic() - 1000
+        assert embedder.unload_if_idle(300) is True
+        assert embedder._model is None
+        assert embedder._last_used_at is None
+
+    def test_clap_embedder_keeps_model_when_recently_used(self, tmp_path):
+        embedder = auto_next_v2_model.ClapEmbedder(tmp_path)
+        embedder._model = object()
+        embedder._last_used_at = time.monotonic()
+        assert embedder.unload_if_idle(300) is False
+        assert embedder._model is not None
+
+    def test_unload_if_idle_never_loads(self, tmp_path):
+        # Nothing loaded: the idle check must not trigger a load/download.
+        embedder = auto_next_v2_model.ClapEmbedder(tmp_path)
+        assert embedder.unload_if_idle(0) is False
+        assert embedder._model is None
+
+    def test_engine_delegates_unload_if_idle(self, store):
+        class StubEmbedder(FakeEmbedder):
+            def __init__(self):
+                super().__init__()
+                self.idle_calls = []
+
+            def unload_if_idle(self, idle_seconds):
+                self.idle_calls.append(idle_seconds)
+                return True
+
+        stub = StubEmbedder()
+        engine = AutoNextV2Engine(store, stub)
+        assert engine.unload_if_idle(42) is True
+        assert stub.idle_calls == [42]
+
+    def test_engine_unload_if_idle_without_support(self, store):
+        engine = AutoNextV2Engine(store, FakeEmbedder())
+        assert engine.unload_if_idle(0) is False
 
 
 class FakeEmbedder:

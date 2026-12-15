@@ -16,6 +16,7 @@ import importlib.util
 import shutil
 import subprocess
 import threading
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -31,6 +32,9 @@ EMBEDDING_DIM = 512
 SAMPLE_RATE = 48000
 WINDOW_SECONDS = 10.0
 CHUNK_FRACTIONS = (0.25, 0.5, 0.75)
+#: Loaded weights are released after this much idle time (checked lazily on
+#: the daemon's status heartbeat; the next embedding simply reloads them).
+MODEL_IDLE_UNLOAD_SECONDS = 300.0
 
 # numpy is deliberately absent: nothing imports it directly, and
 # torch/transformers pull it in transitively.
@@ -181,6 +185,7 @@ class ClapEmbedder:
         self._model = None
         self._processor = None
         self._device = None
+        self._last_used_at: float | None = None
         self._lock = threading.Lock()
         # Serialises processor+forward: lazy-embed and warming threads must
         # never run CLAP inference concurrently on the shared model.
@@ -211,6 +216,7 @@ class ClapEmbedder:
             pooled_output = getattr(features, "pooler_output", None)
             tensor = pooled_output if pooled_output is not None else features
             vectors = tensor.detach().cpu().float().tolist()
+            self._last_used_at = time.monotonic()
         dim = len(vectors[0]) if vectors else 0
         pooled = [sum(vec[i] for vec in vectors) / len(vectors) for i in range(dim)]
         return list(normalize(tuple(pooled)))
@@ -221,6 +227,21 @@ class ClapEmbedder:
             self._model = None
             self._processor = None
             self._device = None
+            self._last_used_at = None
+
+    def unload_if_idle(self, idle_seconds: float = MODEL_IDLE_UNLOAD_SECONDS) -> bool:
+        """Release the weights after ``idle_seconds`` without an embedding.
+
+        Returns True when this call actually unloaded. The next embedding
+        reloads on demand, so eviction costs one model load (~seconds) on
+        the next background embed — never blocking playback.
+        """
+        if self._model is None or self._last_used_at is None:
+            return False
+        if time.monotonic() - self._last_used_at < idle_seconds:
+            return False
+        self.unload()
+        return True
 
     def _ensure_loaded(self) -> None:
         if self._model is not None:
@@ -248,3 +269,4 @@ class ClapEmbedder:
                 .eval()
             )
             self._device = device
+            self._last_used_at = time.monotonic()

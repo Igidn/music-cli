@@ -1165,6 +1165,15 @@ class PlaybackSession:
 
     def status(self) -> dict:
         """A JSON-serializable snapshot for IPC clients."""
+        # Lazy idle eviction: the status heartbeat is the one periodic
+        # touchpoint the daemon already has, so a model idle past the TTL
+        # releases its RAM here instead of needing a watcher thread. The
+        # check is a timestamp comparison when unloaded or recently used.
+        engine = self._auto_next_v2_engine
+        if engine is not None:
+            unload_if_idle = getattr(engine, "unload_if_idle", None)
+            if callable(unload_if_idle):
+                unload_if_idle()
         player = self.client.player
         current = self.client.current
         return {

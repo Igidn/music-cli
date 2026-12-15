@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
-from .model import Embedder, model_is_downloaded
+from .model import MODEL_IDLE_UNLOAD_SECONDS, Embedder, model_is_downloaded
 from .store import AutoNextV2Store
 
 
@@ -59,6 +59,13 @@ class AutoNextV2Engine:
         unload = getattr(self.embedder, "unload", None)
         if callable(unload):
             unload()
+
+    def unload_if_idle(self, idle_seconds: float = MODEL_IDLE_UNLOAD_SECONDS) -> bool:
+        """Release idle loaded weights; False when nothing was unloaded."""
+        unload_if_idle = getattr(self.embedder, "unload_if_idle", None)
+        if callable(unload_if_idle):
+            return bool(unload_if_idle(idle_seconds))
+        return False
 
     def close(self) -> None:
         self.store.close()

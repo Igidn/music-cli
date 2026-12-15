@@ -1061,6 +1061,15 @@ def cache_track(client, video_id):
 
 
 class TestAutoNextV2:
+    def test_status_evicts_idle_model(self, client, history, settings, tmp_path):
+        session, engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        calls = []
+        engine.unload_if_idle = lambda *args, **kwargs: calls.append(1) or False
+        session.status()
+        assert calls == [1]
+
     def test_auto_next_v2_pick_beats_radio_fallback(
         self, client, history, settings, tmp_path, monkeypatch
     ):
