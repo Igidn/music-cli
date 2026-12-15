@@ -190,14 +190,15 @@ class NowPlaying(Widget):
             widget.set_classes(("hidden",))
 
     def set_score(self, score: float | None) -> None:
-        """Show the auto-next-v2 preference score, e.g. ``v2 0.83``.
+        """Show the auto-next-v2 preference score, e.g. ``0.83``.
 
         Permanent debug HUD: hidden only when there is no score (v2 off,
-        unembedded track, or no feedback yet).
+        unembedded track, or no feedback yet). The bare number keeps it
+        from doubling the "v2" already shown by the Auto-next v2 badge.
         """
         widget = self.query_one("#np-score", Static)
         if isinstance(score, (int, float)) and not isinstance(score, bool):
-            widget.update(f"v2 {score:.2f}")
+            widget.update(f"{score:.2f}")
             widget.set_classes(("on",))
         else:
             widget.update("")

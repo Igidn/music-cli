@@ -2190,7 +2190,7 @@ def test_score_badge_and_queue_scores_follow_status(monkeypatch):
             _push(app, status)
             await pilot.pause(0.3)
             badge = np.query_one("#np-score")
-            assert str(badge.content) == "v2 0.91"
+            assert str(badge.content) == "0.91"
             assert badge.has_class("on")
             queue_list = app.query_one(QueueList)
             assert queue_list._tracks[0].score == 0.83
