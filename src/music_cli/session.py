@@ -844,6 +844,9 @@ class PlaybackSession:
             return self._pop_manual(0)
         if self._downloads_context:
             return self._next_download()
+        # Remember whether any candidate was even attempted: a refill retry
+        # (below) must not re-attempt picks whose playback just failed.
+        had_v2_picks = bool(self._auto_next_v2_picks())
         v2_pick = self._next_auto_next_v2_track()
         if v2_pick is not None:
             return v2_pick
@@ -858,6 +861,17 @@ class PlaybackSession:
                 self._kick_auto_next_v2_warm()  # embed the fresh radio tracks for later
         if not client.queue:
             return None
+        if not had_v2_picks:
+            # The queue ran dry and was just refilled: rerank the fresh
+            # queue before popping it classically. Refills often contain
+            # already-embedded tracks (embeddings outlive cache eviction),
+            # and for an explicit playlist the gate stays closed, so the
+            # playlist order is still kept. Skipped when the first attempt
+            # already had (and failed) picks, so failing tracks are not
+            # retried within the same advance.
+            v2_pick = self._next_auto_next_v2_track()
+            if v2_pick is not None:
+                return v2_pick
         track = client.next()
         self.record(self.client.current)  # type: ignore[arg-type]
         return track

@@ -1204,6 +1204,31 @@ class TestAutoNextV2:
         assert client.watch.calls == []  # radio refill never consulted
         assert [t.video_id for t in client.queue] == ["bad"]  # played entry popped
 
+    def test_refilled_radio_queue_is_reranked_before_popping(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        """Queue exhausted: the radio refill must be reranked before playing
+        from it, not popped classically as ``queue[0]``. Regression: the
+        refill-triggering track used to bypass reranking even when the
+        fresh queue contained already-embedded candidates."""
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {"cur": (1.0, 0.0), "good": (0.9, 0.1), "bad": (0.0, 1.0)},
+        )
+        client.queue = []  # YouTube queue exhausted
+        client.watch = FakeWatch(radio_tracks=[make_track("bad"), make_track("good")])
+        client.player.position = 190.0  # heard it out: completion, not a skip
+        picked = session.next_track()
+        assert client.watch.calls == [("cur", True)]  # radio refill fetched
+        assert picked.video_id == "good"  # reranked refill, not queue[0]
+        assert client.current.video_id == "good"
+        assert [t.video_id for t in client.queue] == ["bad"]
+
     def test_natural_end_advances_with_only_auto_next_v2_on(
         self, client, history, settings, tmp_path, monkeypatch
     ):
