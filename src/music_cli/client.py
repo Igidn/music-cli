@@ -458,7 +458,9 @@ class MusicClient:
         """
         if self._playlist_id != playlist_id:
             return None
-        self._playlist = [track for track in self._playlist if track.video_id != video_id]
+        self._playlist = [
+            track for track in self._playlist if track.video_id != video_id
+        ]
         kept = [track for track in self.queue if track.video_id != video_id]
         removed = len(self.queue) - len(kept)
         self.queue = kept

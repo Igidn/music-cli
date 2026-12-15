@@ -64,6 +64,10 @@ music-cli login
 | `lyrics [query]` | Print a track's lyrics (current track, or top search result) |
 | `rpc setup <application id>` | Set the Discord application id for Rich Presence |
 | `rpc toggle` | Turn Discord Rich Presence on or off |
+| `auto-next-v2 enable` | Download the embedding model and turn auto-next-v2 on |
+| `auto-next-v2 disable` / `auto-next-v2 disable --purge` | Turn auto-next-v2 off; `--purge` also deletes model, embeddings and feedback |
+| `auto-next-v2 status` | Show auto-next-v2 state, indexed tracks, likes/dislikes |
+| `like` / `dislike` | Rate the current track (or `--video-id <id>`) |
 
 ## Keybindings
 
@@ -77,8 +81,32 @@ music-cli login
 | `a` / `l` / `m` | Auto-next / Loop / Mute |
 | `+` / `-` | Volume |
 | `Ctrl+d` | Download current track |
+| `L` / `D` | Like / dislike current track |
+| `S` | Toggle auto-next-v2 (needs the downloaded model — see below) |
 | `q` | Quit, music keeps playing in the background |
 | `Ctrl+q` | Quit and stop playback |
+
+## Auto-next v2 (optional)
+
+Auto-next v2 reranks the current YouTube queue (plus tracks you liked) by
+comparing audio embeddings (LAION-CLAP), steered by your likes, dislikes,
+skips and completions; until queue tracks are embedded it simply plays in
+YouTube order. It is **off by default and costs nothing until enabled**:
+
+```sh
+uv tool install 'music-cli[auto-next-v2]'   # optional ML dependencies (several GB)
+music-cli auto-next-v2 enable               # warns + confirms, downloads the model (~600 MB)
+music-cli auto-next-v2 status
+music-cli auto-next-v2 disable              # stop immediately; keeps model/data
+music-cli auto-next-v2 disable --purge      # also deletes model, embeddings, feedback
+```
+
+Enable-time compute warning: besides the ~600 MB model download (and the
+multi-GB `[auto-next-v2]` dependencies), the loaded model holds RAM in the daemon
+and every newly played track costs a background embedding pass — real CPU
+(or GPU) time, heat and battery while enabled. Embeddings and feedback
+never leave your machine; the only network call is the one-time model
+download from Hugging Face.
 
 ## License
 

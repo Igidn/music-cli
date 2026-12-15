@@ -307,9 +307,7 @@ class TestPlay:
 
 
 class TestPlaylistRemovalSync:
-    def test_removed_track_dropped_from_queue_and_loop_snapshot(
-        self, client, session
-    ):
+    def test_removed_track_dropped_from_queue_and_loop_snapshot(self, client, session):
         client.library = FakeLibrary(
             [make_track("p1"), make_track("p2"), make_track("p3")]
         )
@@ -339,9 +337,7 @@ class TestPlaylistRemovalSync:
         assert track.video_id == "p1"
         assert [t.video_id for t in client.queue] == ["p3"]
 
-    def test_removal_sync_only_applies_to_the_playing_playlist(
-        self, client, session
-    ):
+    def test_removal_sync_only_applies_to_the_playing_playlist(self, client, session):
         client.library = FakeLibrary([make_track("p1"), make_track("p2")])
         session.play_playlist("PL")
         result = session.playlist_track_removed("OTHER", "p2")
@@ -876,6 +872,9 @@ class TestStatus:
             "muted": False,
             "loop": False,
             "auto_next": True,
+            "auto_next_v2": False,
+            "auto_next_v2_ready": False,
+            "rating": None,
             "queue": [],
         }
 
@@ -1009,3 +1008,604 @@ class TestClearQueue:
         assert client.queue == []  # stale playlist remainder dropped up front
         assert client._playlist == []
         assert session.clear_queue() == 1  # only the remaining download
+
+
+class FakeEmbedder:
+    """Embedder seam: records calls, returns a canned unit vector."""
+
+    model_id = "fake-model"
+
+    def __init__(self):
+        self.calls = []
+
+    def embed_file(self, path):
+        self.calls.append(str(path))
+        return [1.0, 0.0]
+
+
+def make_auto_next_v2_session(
+    client, history, settings, tmp_path, *, enabled=True, ready=True
+):
+    """A session with an injected fake auto-next-v2 engine (no torch, tmp store)."""
+    from music_cli.auto_next_v2.engine import AutoNextV2Engine
+    from music_cli.auto_next_v2.store import AutoNextV2Store
+
+    settings.set(SETTING_AUTO_NEXT, True)
+    if enabled:
+        settings.set("auto_next_v2_enabled", True)
+    embedder = FakeEmbedder()
+    engine = AutoNextV2Engine(
+        AutoNextV2Store(tmp_path / "auto-next-v2.db"),
+        embedder,
+        ready_check=lambda: ready,
+    )
+    session = PlaybackSession(client, history, settings, auto_next_v2_engine=engine)
+    return session, engine, embedder
+
+
+def seed_embeddings(store, vectors):
+    for video_id, vector in vectors.items():
+        store.upsert_embedding(video_id, "fake-model", vector)
+
+
+def cache_track(client, video_id):
+    """Put a fake audio file for ``video_id`` into the client's cache."""
+    from music_cli.storage.cache import TrackMeta
+
+    src = client.cache.directory / f"src-{video_id}"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_bytes(b"audio")
+    client.cache.commit(
+        video_id, TrackMeta(title=f"Stream {video_id}", ext="m4a"), src=src
+    )
+
+
+class TestAutoNextV2:
+    def test_auto_next_v2_pick_beats_radio_fallback(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        client.watch = FakeWatch(radio_tracks=[make_track("radio1")])
+        session.play_video("cur", "Current")
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {"cur": (1.0, 0.0), "good": (0.9, 0.1), "bad": (0.0, 1.0)},
+        )
+        # YouTube queued "bad" first; auto-next-v2 reranks the live queue, so the
+        # embedded "good" (similar to current) plays instead.
+        client.queue = [make_track("bad"), make_track("good")]
+        client.player.position = 190.0  # heard it out: completion, not a skip
+        picked = session.next_track()
+        assert picked.video_id == "good"
+        assert client.current.video_id == "good"
+        assert client.watch.calls == []  # radio refill never consulted
+        assert [t.video_id for t in client.queue] == ["bad"]  # played entry popped
+
+    def test_local_track_outside_queue_and_not_liked_is_not_picked(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        # A highly-ranked embedded LOCAL track: not in the YouTube queue and
+        # not liked, so it is no longer a auto-next-v2 candidate at all.
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {"cur": (1.0, 0.0), "local-good": (0.99, 0.01)},
+        )
+        client.queue = [make_track("watch1"), make_track("watch2")]
+        picked = session.next_track()
+        assert picked.video_id == "watch1"  # classic queue order fallback
+        assert client.current.video_id == "watch1"
+
+    def test_manual_queue_still_first(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        seed_embeddings(
+            session.auto_next_v2_store, {"cur": (1.0, 0.0), "good": (0.9, 0.1)}
+        )
+        session.queue_add(video_id="manual", title="Manual")
+        session.next_track()
+        assert client.current.video_id == "manual"
+
+    def test_downloads_walk_untouched(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        from music_cli.storage.state import DownloadsStore
+
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        client.downloads = DownloadsStore(tmp_path / "downloads.db")
+        client.downloads.record("d1", "First")
+        client.downloads.record("d2", "Second")  # newest-first: d2, d1
+        session.play_download("d1", "First")
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {"d1": (1.0, 0.0), "d2": (0.0, 1.0), "good": (0.9, 0.1)},
+        )
+        session.next_track()  # Downloads walk wraps/nexts inside the list
+        assert client.current.video_id == "d2"
+
+    def test_playlist_context_suppresses_auto_next_v2(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        client.library = FakeLibrary(
+            [make_track("p1"), make_track("p2"), make_track("p3")]
+        )
+        session.play_playlist("PL")
+        # Even though p3 is embedded and would rerank above p2, the explicit
+        # playlist order is kept while its queue is non-empty — including
+        # after the loop refill re-queues the playlist.
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {"p1": (1.0, 0.0), "p2": (0.0, 1.0), "p3": (0.9, 0.1)},
+        )
+        client.player.position = 190.0
+        session.next_track()
+        assert client.current.video_id == "p2"  # playlist order kept
+        client.player.position = 190.0
+        session.next_track()
+        assert client.current.video_id == "p3"
+        client.player.position = 190.0
+        session.next_track()  # queue empty: no auto-next-v2 candidates, loop refill
+        assert client.current.video_id == "p1"
+        client.player.position = 190.0
+        session.next_track()  # refilled playlist still suppresses auto-next-v2
+        assert client.current.video_id == "p2"
+
+    def test_early_manual_next_logs_skip_and_natural_end_logs_complete(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("early", "Early")
+        client.player.position = 5.0  # 5 s into a 200 s track
+        session.next_track()
+        kinds = [e.kind for e in session.auto_next_v2_store.feedback_events("early")]
+        assert kinds == ["skip"]
+
+        session.play_video("full", "Full")
+        client.player.position = 200.0
+        session.on_track_end()
+        kinds = [e.kind for e in session.auto_next_v2_store.feedback_events("full")]
+        assert kinds == ["complete"]
+
+    def test_mostly_listened_manual_next_is_not_a_skip(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("mid", "Mid")
+        client.player.position = 100.0  # half of 200 s: neither skip nor complete
+        session.next_track()
+        assert session.auto_next_v2_store.feedback_events("mid") == []
+
+    def test_disabled_uses_classic_fallback(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path, enabled=False
+        )
+        client.watch = FakeWatch(radio_tracks=[make_track("radio1")])
+        session.play_video("cur", "Current")
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {"cur": (1.0, 0.0), "good": (0.9, 0.1), "bad": (0.0, 1.0)},
+        )
+        session.next_track()
+        assert client.current.video_id == "radio1"
+
+    def test_not_ready_uses_classic_fallback(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path, ready=False
+        )
+        client.watch = FakeWatch(radio_tracks=[make_track("radio1")])
+        session.play_video("cur", "Current")
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {"cur": (1.0, 0.0), "good": (0.9, 0.1), "bad": (0.0, 1.0)},
+        )
+        session.next_track()
+        assert client.current.video_id == "radio1"
+
+    def test_disabling_stops_lazy_embedding(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        cache_track(client, "t1")
+        cache_track(client, "t2")
+        session.play_video("t1", "One")
+        session._embed_current("t1")  # synchronous stand-in for the bg thread
+        assert len(embedder.calls) == 1
+
+        assert session.set_auto_next_v2("off") is False
+        session.play_video("t2", "Two")
+        session._embed_current("t2")
+        assert len(embedder.calls) == 1  # zero new calls after disable
+        assert not session.auto_next_v2_store.has_embedding("t2", "fake-model")
+
+    def test_reload_auto_next_v2_picks_up_external_flip(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        settings.set("auto_next_v2_enabled", False)
+        state = session.reload_auto_next_v2()
+        assert state["enabled"] is False
+        assert state["model_ready"] is False
+        session.play_video("t1", "One")
+        session._embed_current("t1")
+        assert embedder.calls == []
+
+    def test_set_auto_next_v2_on_requires_model(
+        self, client, history, settings, tmp_path
+    ):
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path, enabled=False, ready=False
+        )
+        with pytest.raises(PlayerError, match="auto-next-v2 enable"):
+            session.set_auto_next_v2("on")
+        assert session.auto_next_v2 is False
+
+    def test_lazy_embed_stores_embedding_and_skips_known(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        cache_track(client, "t1")
+        session.play_video("t1", "One")
+        session._embed_current("t1")
+        assert session.auto_next_v2_store.get_embedding("t1", "fake-model") == (
+            1.0,
+            0.0,
+        )
+        session._embed_current("t1")  # already indexed: no second pass
+        assert len(embedder.calls) == 1
+
+    def test_feedback_toggle_and_status_rating(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        assert session.set_feedback("", "like") == {
+            "video_id": "cur",
+            "rating": "like",
+            "auto_next_v2_enabled": True,
+        }
+        assert session.status()["rating"] == "like"
+        # Pressing the same rating again clears it.
+        assert session.set_feedback("cur", "like")["rating"] is None
+        assert session.status()["rating"] is None
+        assert session.set_feedback("cur", "dislike")["rating"] == "dislike"
+        assert session.set_feedback("cur", "clear")["rating"] is None
+        with pytest.raises(PlayerError, match="unknown feedback kind"):
+            session.set_feedback("cur", "meh")
+
+    def test_panel_shows_auto_next_v2_queue_and_matches_next_pick(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {"cur": (1.0, 0.0), "good": (0.9, 0.1), "bad": (0.0, 1.0)},
+        )
+        # Embedded queue tracks are reranked first; unembedded YouTube queue
+        # tracks follow in their original order.
+        client.queue = [
+            make_track("watch1"),
+            make_track("bad"),
+            make_track("watch2"),
+            make_track("good"),
+        ]
+        shown = [entry["video_id"] for entry in session.queue()]
+        assert shown == ["good", "bad", "watch1", "watch2"]
+        client.player.position = 190.0
+        session.next_track()
+        assert client.current.video_id == "good"
+
+    def test_panel_manual_queue_still_first_with_auto_next_v2(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        seed_embeddings(
+            session.auto_next_v2_store, {"cur": (1.0, 0.0), "good": (0.9, 0.1)}
+        )
+        client.queue = [make_track("good")]
+        session.queue_add(video_id="manual", title="Manual")
+        shown = [entry["video_id"] for entry in session.queue()]
+        assert shown == ["manual", "good"]
+
+    def test_panel_shows_playlist_queue_while_playlist_active(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        client.library = FakeLibrary(
+            [make_track("p1"), make_track("p2"), make_track("p3")]
+        )
+        session.play_playlist("PL")
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {"p1": (1.0, 0.0), "good": (0.9, 0.1), "bad": (0.0, 1.0)},
+        )
+        shown = [entry["video_id"] for entry in session.queue()]
+        assert shown == ["p2", "p3"]  # explicit playlist order wins in panel too
+
+    def test_panel_falls_back_to_watch_queue_without_candidates(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        seed_embeddings(
+            session.auto_next_v2_store, {"cur": (1.0, 0.0)}
+        )  # pool too small
+        client.queue = [make_track("watch1")]
+        shown = [entry["video_id"] for entry in session.queue()]
+        assert shown == ["watch1"]
+
+    def test_panel_auto_next_v2_queue_updates_on_feedback(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {"cur": (1.0, 0.0), "good": (0.9, 0.1), "bad": (0.0, 1.0)},
+        )
+        client.queue = [make_track("good"), make_track("bad")]
+        assert session.queue()[0]["video_id"] == "good"
+        session.set_feedback("good", "dislike")
+        shown = [entry["video_id"] for entry in session.queue()]
+        assert "good" not in shown
+
+    def test_warm_pool_embeds_youtube_queue_tracks(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        seed_embeddings(session.auto_next_v2_store, {"cur": (1.0, 0.0)})
+        client.queue = [make_track("q1"), make_track("q2"), make_track("q3")]
+        session._warm_auto_next_v2_pool()
+        for video_id in ("q1", "q2", "q3"):
+            assert session.auto_next_v2_store.has_embedding(video_id, "fake-model")
+        assert {path.rsplit("/", 1)[-1] for path in embedder.calls} == {
+            "q1.m4a",
+            "q2.m4a",
+            "q3.m4a",
+        }
+        # Warmed tracks are now ranked candidates, ahead of any leftovers.
+        shown = [entry["video_id"] for entry in session.queue()]
+        assert set(shown) == {"q1", "q2", "q3"}
+
+    def test_warm_pool_does_nothing_when_disabled(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path, enabled=False
+        )
+        session.play_video("cur", "Current")
+        client.queue = [make_track("q1")]
+        session._warm_auto_next_v2_pool()
+        assert embedder.calls == []
+        assert not session.auto_next_v2_store.has_embedding("q1", "fake-model")
+
+    def test_every_fourth_auto_next_v2_play_picks_a_liked_track(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {
+                "cur": (1.0, 0.0),
+                "aaa-liked": (1.0, 0.0),
+                "liked": (0.0, 1.0),
+                "q1": (0.7, 0.7),
+                "q2": (0.7, 0.7),
+                "q3": (0.7, 0.7),
+                "q4": (0.7, 0.7),
+            },
+        )
+        client.queue = [make_track(f"q{i}") for i in range(1, 5)]
+        session.set_feedback("aaa-liked", "like")
+        session.set_feedback("liked", "like")
+        played = []
+        for _ in range(4):
+            client.player.position = 190.0  # completion, not a skip
+            played.append(session.next_track().video_id)
+        # Queue tracks rerank first; the 4th auto-next-v2 play tries liked first.
+        assert played[:3] == ["q1", "q2", "q3"]
+        assert played[3] in {"aaa-liked", "liked"}
+        assert session.auto_next_v2_store.latest_rating(played[3]) == "like"
+        assert session._auto_next_v2_play_count == 4
+
+    def test_auto_next_v2_play_counter_resets_on_toggle_and_reload(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session._auto_next_v2_play_count = 3
+        session.reload_auto_next_v2()
+        assert session._auto_next_v2_play_count == 0
+        session._auto_next_v2_play_count = 3
+        session.set_auto_next_v2("off")
+        assert session._auto_next_v2_play_count == 0
+
+    def test_same_artist_penalty_demotes_candidate(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        history.record(
+            PlayedTrack(video_id="recent1", title="Recent", artists=("Shared Artist",))
+        )
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {
+                "cur": (1.0, 0.0),
+                "same-artist": (0.9, 0.1),
+                "other": (0.85, 0.15),
+            },
+        )
+        client.queue = [
+            make_track("same-artist", artists=("Shared Artist",)),
+            make_track("other", artists=("Someone Else",)),
+        ]
+        picked = session.next_track()
+        assert picked.video_id == "other"
+
+    def test_play_queue_track_uses_displayed_auto_next_v2_index(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {"cur": (1.0, 0.0), "good": (0.9, 0.1), "bad": (0.0, 1.0)},
+        )
+        client.queue = [
+            make_track("bad"),
+            make_track("good"),
+            make_track("rest"),
+        ]
+        # Displayed: auto-next-v2-ranked [good, bad], then unembedded rest.
+        assert [e["video_id"] for e in session.queue()] == ["good", "bad", "rest"]
+        stream = session.play_queue_track(0)  # displayed head, not queue[0]
+        assert stream.video_id == "good"
+        assert client.current.video_id == "good"
+        assert [t.video_id for t in client.queue] == ["bad", "rest"]
+        # The unembedded-rest entry resolves by video id too.
+        assert [e["video_id"] for e in session.queue()] == ["bad", "rest"]
+        stream = session.play_queue_track(1)
+        assert stream.video_id == "rest"
+        assert client.current.video_id == "rest"
+        assert [t.video_id for t in client.queue] == ["bad"]
+
+    def test_play_queue_track_plays_displayed_liked_entry(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {"cur": (1.0, 0.0), "good": (0.9, 0.1), "liked": (0.0, 1.0)},
+        )
+        client.queue = [make_track("good")]
+        session.set_feedback("liked", "like")
+        # The liked track is injected ahead of the queue track it outranks.
+        assert [e["video_id"] for e in session.queue()] == ["liked", "good"]
+        stream = session.play_queue_track(0)
+        assert stream.video_id == "liked"
+        assert client.current.video_id == "liked"
+        assert [t.video_id for t in client.queue] == ["good"]  # queue untouched
+
+    def test_prefetch_targets_auto_next_v2_top_pick(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        threads = _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {"cur": (1.0, 0.0), "good": (0.9, 0.1), "bad": (0.0, 1.0)},
+        )
+        client.queue = [make_track("bad"), make_track("good")]
+        threads.clear()
+        session._prefetch_next()
+        assert [thread.args for thread in threads] == [("good",)]
+
+    def test_warm_suppressed_in_playlist_context(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        threads = _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        client.library = FakeLibrary([make_track("p1"), make_track("p2")])
+        session.play_playlist("PL")
+        threads.clear()
+        session._kick_auto_next_v2_warm()
+        assert threads == []  # no warming while an explicit playlist plays
+        session._playlist_context = False
+        session._kick_auto_next_v2_warm()
+        assert len(threads) == 1
+
+    def test_feedback_recorded_while_disabled(self, client, session):
+        # The plain session fixture: auto-next-v2 off, no engine injected.
+        session.play_video("cur", "Current")
+        result = session.set_feedback("", "like")
+        assert result["rating"] == "like"
+        assert result["auto_next_v2_enabled"] is False
+        assert session.auto_next_v2_store.latest_rating("cur") == "like"
+        assert session.status()["auto_next_v2"] is False
+        assert session.status()["rating"] == "like"

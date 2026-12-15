@@ -10,12 +10,17 @@ follows the player around.
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable
+from typing import Any
 
+from .auto_next_v2.rank import diversify_scored, scored_auto_next_v2_picks
+from .auto_next_v2.store import AutoNextV2Store
 from .client import MusicClient
 from .core.errors import PlayerError
 from .storage.state import (
     SETTING_AUTO_NEXT,
+    SETTING_AUTO_NEXT_V2,
     SETTING_LOOP,
     SETTING_MUTED,
     SETTING_VOLUME,
@@ -28,17 +33,58 @@ from .yt.extract import PlaylistTrack, StreamInfo
 
 _ON_OFF = ("on", "off", "toggle")
 
+# Listening-outcome thresholds (spec decision 5): a manual next inside both
+# bounds is an early skip; reaching the completion fraction counts complete.
+SKIP_MAX_SECONDS = 30.0
+SKIP_MAX_FRACTION = 0.25
+COMPLETE_MIN_FRACTION = 0.9
+# How many recently played ids feed the repetition-fatigue penalty.
+RECENT_TRACK_LIMIT = 20
+# How many auto-next-v2-ranked candidates the Up-Next panel displays.
+AUTO_NEXT_V2_QUEUE_DISPLAY_LIMIT = 50
+# How many not-yet-embedded YouTube queue tracks one background warming
+# pass downloads + embeds (the rest wait for later passes).
+AUTO_NEXT_V2_WARM_LIMIT = 8
+# Every Nth successful auto-next-v2 play tries liked candidates first
+# (counter % AUTO_NEXT_V2_LIKE_EVERY == AUTO_NEXT_V2_LIKE_EVERY - 1): a deterministic
+# interleave that mixes already-liked tracks into the reranked queue.
+AUTO_NEXT_V2_LIKE_EVERY = 4
+# Anti-boring: flat score subtraction when a candidate shares an artist
+# with a recently played track (session-side; rank.py stays metadata-free).
+SAME_ARTIST_PENALTY = 0.15
+
+
+def _duration_seconds(raw: Any) -> float | None:
+    """Normalize a duration to seconds (numbers pass, "m:ss" parses)."""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw) if raw >= 0 else None
+    if isinstance(raw, str):
+        try:
+            parts = [int(part) for part in raw.split(":")]
+        except ValueError:
+            return None
+        if len(parts) == 2 and 0 <= parts[1] < 60:
+            return parts[0] * 60.0 + parts[1]
+        if len(parts) == 3 and 0 <= parts[1] < 60 and 0 <= parts[2] < 60:
+            return parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]
+    return None
+
 
 def _load_up_next_safe(
     client: MusicClient,
     video_id: str,
     is_stale: Callable[[], bool] | None = None,
+    on_done: Callable[[], None] | None = None,
 ) -> None:
     """Thread body for the up-next refresh; failures just leave it empty."""
     try:
         client.load_queue(video_id, is_stale=is_stale)
     except PlayerError:
         pass
+    if on_done is not None and not (is_stale is not None and is_stale()):
+        on_done()
 
 
 class PlaybackSession:
@@ -54,6 +100,7 @@ class PlaybackSession:
         client: MusicClient,
         history_store: PlayHistoryStore | None = None,
         settings_store: SettingsStore | None = None,
+        auto_next_v2_engine: Any | None = None,
     ) -> None:
         self.client = client
         self._history = (
@@ -62,6 +109,43 @@ class PlaybackSession:
         self._settings = (
             settings_store if settings_store is not None else SettingsStore()
         )
+        # Auto-next v2 engine: injected in tests (fake embedder + tmp store),
+        # lazily built from settings in production. ``None`` engine plus the
+        # setting off is exactly the pre-auto-next-v2 behaviour. The store is always
+        # present (cheap SQLite) so explicit ratings recorded while disabled
+        # seed the preference vector for when it is enabled.
+        self._auto_next_v2_engine = auto_next_v2_engine
+        self._auto_next_v2_store: AutoNextV2Store = (
+            getattr(auto_next_v2_engine, "store", None) or AutoNextV2Store()
+        )
+        self._auto_next_v2_enabled = self._settings.get_bool(
+            SETTING_AUTO_NEXT_V2, False
+        )
+        # Bumped whenever auto-next-v2 is toggled/reloaded, so a background
+        # embedding already in flight can tell it must not store/start anew.
+        self._auto_next_v2_generation = 0
+        # Successful auto-next-v2 plays since the last reload/toggle; drives the
+        # deterministic liked-track interleave (see AUTO_NEXT_V2_LIKE_EVERY).
+        self._auto_next_v2_play_count = 0
+        # Set by play_playlist/play_album: suppresses auto-next-v2 picks until that
+        # playlist's remainder is exhausted (explicit order is kept in v1).
+        self._playlist_context = False
+        self._current_video_id = ""
+        self._current_started_at: float | None = None
+        self._outcome_token: tuple[str, float | None] | None = None
+        self._recent_video_ids: list[str] = []
+        # Cached auto-next-v2 ranking (picks + display tracks) shared by the
+        # Up-Next panel and _next_auto_next_v2_track: recomputing cosine scores
+        # over every embedding on each status heartbeat would hammer the
+        # daemon loop, so it only recomputes when the inputs change
+        # (new play, new feedback, new embedding, auto-next-v2 toggled).
+        self._auto_next_v2_cache_version = 0
+        self._auto_next_v2_cache: (
+            tuple[Any, list[str], list[PlaylistTrack], set[str]] | None
+        ) = None
+        # Serialises auto-next-v2 pool warming so overlapping kicks collapse into
+        # the one running pass (which re-reads the live queue each step).
+        self._warm_lock = threading.Lock()
         self.last_video_id: str = ""
         # Set when a play started from the Downloads list: auto-next then walks
         # this snapshot of the Downloads list instead of the queue/radio.
@@ -82,6 +166,10 @@ class PlaybackSession:
         player.muted = self._settings.get_bool(SETTING_MUTED)
         client.loop = self._settings.get_bool(SETTING_LOOP)
         self._auto_next = self._settings.get_bool(SETTING_AUTO_NEXT, True)
+        if self._auto_next_v2_enabled:
+            # Building the engine loads no weights (torch stays lazy); the
+            # model itself loads on the first background embedding.
+            self._ensure_auto_next_v2_engine()
 
     @property
     def auto_next(self) -> bool:
@@ -91,6 +179,96 @@ class PlaybackSession:
     def auto_next(self, value: bool) -> None:
         self._auto_next = value
         self._settings.set(SETTING_AUTO_NEXT, value)
+
+    @property
+    def auto_next_v2(self) -> bool:
+        return self._auto_next_v2_enabled
+
+    @auto_next_v2.setter
+    def auto_next_v2(self, value: bool) -> None:
+        self._auto_next_v2_enabled = value
+        self._settings.set(SETTING_AUTO_NEXT_V2, value)
+
+    @property
+    def auto_next_v2_store(self) -> AutoNextV2Store:
+        """The feedback/embedding store (also used while auto-next-v2 is off)."""
+        return self._auto_next_v2_store
+
+    def _ensure_auto_next_v2_engine(self) -> Any:
+        """Return the auto-next-v2 engine, building the real one on first need."""
+        if self._auto_next_v2_engine is None:
+            from .auto_next_v2.engine import build_engine
+
+            self._auto_next_v2_engine = build_engine(store=self._auto_next_v2_store)
+        return self._auto_next_v2_engine
+
+    def _auto_next_v2_ready(self) -> bool:
+        """Enabled and the engine's model weights are present."""
+        if not self._auto_next_v2_enabled:
+            return False
+        return bool(self._ensure_auto_next_v2_engine().is_ready())
+
+    def _invalidate_auto_next_v2_queue(self) -> None:
+        """Mark the cached auto-next-v2 ranking stale (inputs changed)."""
+        self._auto_next_v2_cache_version += 1
+
+    def _drop_auto_next_v2_engine(self) -> None:
+        """Stop auto-next-v2 work now: cancel in-flight embedding starts and unload
+        any loaded weights. The (cheap) engine object stays so a later
+        re-enable/reload reuses the same store/embedder seam."""
+        self._auto_next_v2_generation += 1
+        self._invalidate_auto_next_v2_queue()
+        engine = self._auto_next_v2_engine
+        if engine is not None:
+            unload = getattr(engine, "unload", None)
+            if callable(unload):
+                unload()
+
+    def set_auto_next_v2(self, state: str) -> bool:
+        """Turn auto-next-v2 on/off/toggle, persisting the setting.
+
+        Turning it on requires the downloaded model; without it this raises
+        :class:`PlayerError` pointing at ``auto-next-v2 enable``. Turning it off
+        always works and takes effect immediately (no restart).
+        """
+        value = self._resolve_state(state, self._auto_next_v2_enabled)
+        if value and not self._ensure_auto_next_v2_engine().is_ready():
+            raise PlayerError(
+                "auto-next-v2 model is not downloaded — run 'music-cli auto-next-v2 enable'"
+            )
+        self.auto_next_v2 = value
+        self._auto_next_v2_play_count = 0
+        self._invalidate_auto_next_v2_queue()
+        if value:
+            self._ensure_auto_next_v2_engine()
+        else:
+            self._drop_auto_next_v2_engine()
+        return value
+
+    def reload_auto_next_v2(self) -> dict:
+        """Re-read the auto-next-v2 setting and (un)load the engine to match.
+
+        The daemon's ``auto_next_v2_reload`` answer: ``{enabled, model_ready,
+        indexed}``. Used after the CLI flips the setting directly.
+        """
+        self._auto_next_v2_enabled = self._settings.get_bool(
+            SETTING_AUTO_NEXT_V2, False
+        )
+        self._auto_next_v2_generation += 1
+        self._auto_next_v2_play_count = 0
+        self._invalidate_auto_next_v2_queue()
+        ready = False
+        if self._auto_next_v2_enabled:
+            ready = bool(self._ensure_auto_next_v2_engine().is_ready())
+        else:
+            engine = self._auto_next_v2_engine
+            if engine is not None and callable(getattr(engine, "unload", None)):
+                engine.unload()
+        return {
+            "enabled": self._auto_next_v2_enabled,
+            "model_ready": ready,
+            "indexed": self._auto_next_v2_store.embedding_count(),
+        }
 
     @property
     def settings(self) -> SettingsStore:
@@ -104,6 +282,7 @@ class PlaybackSession:
         directly and are skipped.
         """
         self._downloads_context = None
+        self._playlist_context = False
         result = next((r for r in self.client.search(query) if r.video_id), None)
         if result is None:
             raise PlayerError(f"No playable results for {query!r}")
@@ -125,6 +304,7 @@ class PlaybackSession:
         so this prepare returns instantly and there is no long gap where the
         up-next panel would show a stale context.
         """
+        self._playlist_context = False
         self._downloads_context = (
             self.client.downloads.recent() if request.get("from_downloads") else None
         )
@@ -172,6 +352,7 @@ class PlaybackSession:
         into the queue/radio refill (see :meth:`next_track`). Any other play
         clears the context.
         """
+        self._playlist_context = False
         self._downloads_context = (
             self.client.downloads.recent() if from_download else None
         )
@@ -198,10 +379,19 @@ class PlaybackSession:
     def play_queue_track(self, index: int) -> StreamInfo:
         """Play the track shown at ``index`` in the Up-Next panel and record it.
 
-        ``index`` addresses the merged view :meth:`queue` returns: manually
-        queued tracks first, then the remaining downloads (inside the
-        Downloads context) or the auto queue. A failed play re-inserts the
-        track where it was, like the client does for its own queue.
+        ``index`` addresses the merged view :meth:`queue` returns (what the
+        TUI displays): manually queued tracks first, then the remaining
+        downloads (inside the Downloads context), otherwise the auto-next-v2-ranked
+        candidates followed by the rest of the YouTube queue in its original
+        order. Outside Downloads/Downloads context the index is therefore
+        resolved through that displayed list by video id, NOT mapped onto
+        ``client.queue`` directly (auto-next-v2 ranking reorders it): a displayed
+        track that is in ``client.queue`` plays via
+        ``client.play_queue_track`` at its queue position to preserve the
+        pop/re-insert-on-failure semantics, and any other displayed track
+        (an injected liked track) plays by video id. Bounds are the
+        displayed list's length. A failed play re-inserts the track where it
+        was, like the client does for its own queue.
         """
         manual = len(self._next_queue)
         if self._downloads_context:
@@ -212,12 +402,19 @@ class PlaybackSession:
                 return self._play_manual_at(index)
             target = up_next[index - manual]
             return self.play_download(target.video_id, target.title)
-        if not 0 <= index < manual + len(self.client.queue):
+        displayed = self.queue()
+        if not 0 <= index < len(displayed):
             raise PlayerError(f"No track at queue index {index}")
         if index < manual:
             return self._play_manual_at(index)
         self._downloads_context = None
-        stream = self.client.play_queue_track(index - manual)
+        entry = displayed[index]
+        video_id, title = entry["video_id"], entry["title"]
+        queue_ids = [track.video_id for track in self.client.queue]
+        if video_id in queue_ids:
+            stream = self.client.play_queue_track(queue_ids.index(video_id))
+        else:
+            stream = self.client.play_video(video_id, title)
         self.record(stream)
         return stream
 
@@ -277,6 +474,7 @@ class PlaybackSession:
         """Play a playlist from ``start_index``; the client queues the remainder."""
         self._downloads_context = None
         stream = self.client.play_from_playlist(playlist_id, start_index)
+        self._playlist_context = True
         self.record(stream)
         return stream
 
@@ -294,6 +492,7 @@ class PlaybackSession:
         """Play an album from ``start_index``; the client queues the remainder."""
         self._downloads_context = None
         stream = self.client.play_album(album_id, start_index)
+        self._playlist_context = True
         self.record(stream)
         return stream
 
@@ -307,6 +506,8 @@ class PlaybackSession:
         self.client.current = None
         self.client.queue = []
         self._next_queue = []
+        self._playlist_context = False
+        self._invalidate_auto_next_v2_queue()
 
     def resume_last(self) -> StreamInfo | None:
         """Replay the most recent history entry, if any."""
@@ -326,7 +527,198 @@ class PlaybackSession:
             )
         )
         self.last_video_id = stream.video_id
+        self._current_video_id = stream.video_id
+        self._current_started_at = time.time()
+        self._outcome_token = None
+        if stream.video_id in self._recent_video_ids:
+            self._recent_video_ids.remove(stream.video_id)
+        self._recent_video_ids.append(stream.video_id)
+        del self._recent_video_ids[:-RECENT_TRACK_LIMIT]
+        self._invalidate_auto_next_v2_queue()
+        self._kick_auto_next_v2_embed(stream.video_id)
+        self._kick_auto_next_v2_warm()
         self._prefetch_next()
+
+    # -- auto-next-v2 feedback + embedding ---------------------------------
+
+    def _kick_auto_next_v2_embed(self, video_id: str) -> None:
+        """Embed the just-played track in the background (auto-next-v2 on only)."""
+        if not self._auto_next_v2_enabled:
+            return
+        generation = self._auto_next_v2_generation
+        threading.Thread(
+            target=self._embed_current,
+            args=(video_id, generation),
+            daemon=True,
+            name="auto-next-v2-embed",
+        ).start()
+
+    def _embed_current(self, video_id: str, generation: int | None = None) -> None:
+        """Background body: embed ``video_id`` from the audio cache if needed.
+
+        Never raises and never runs inference on the caller's thread in
+        production (the thread is spawned by :meth:`_kick_auto_next_v2_embed`).
+        A disable/reload that bumped the generation stops both the start
+        of a pass and the storing of its result.
+        """
+        if generation is not None and generation != self._auto_next_v2_generation:
+            return
+        if not self._auto_next_v2_enabled:
+            return
+        engine = self._ensure_auto_next_v2_engine()
+        if not engine.is_ready():
+            return
+        if self._auto_next_v2_store.has_embedding(video_id, engine.model_id):
+            return
+        cache = getattr(self.client, "cache", None)
+        path = cache.path_for(video_id) if cache is not None else None
+        if path is None:
+            return
+        if generation is not None and generation != self._auto_next_v2_generation:
+            return
+        # Re-check under the embedder's inference lock regime: a warming
+        # pass may have embedded this track while we raced it here. (Worst
+        # case a duplicate pass runs — inference is serialised by the
+        # embedder lock and the upsert is idempotent.)
+        if self._auto_next_v2_store.has_embedding(video_id, engine.model_id):
+            return
+        engine.embed_track(video_id, path)
+        self._invalidate_auto_next_v2_queue()
+
+    def _kick_auto_next_v2_warm(self) -> None:
+        """Warm the auto-next-v2 candidate pool from the YouTube queue (background).
+
+        Auto-next v2 reranks the current YouTube queue, so a queue track can
+        only be reranked once it has an embedding. Whenever a fresh
+        watch/radio queue arrives, its first few not-yet-embedded tracks
+        (in queue order) are downloaded into the cache and embedded in the
+        background — they then join the reranked pool directly. Bounded
+        per pass, and a disable stops it between tracks.
+        """
+        if (
+            not self._auto_next_v2_enabled
+            or self._downloads_context
+            or self._playlist_context
+        ):
+            return
+        generation = self._auto_next_v2_generation
+        threading.Thread(
+            target=self._warm_auto_next_v2_pool,
+            args=(generation,),
+            daemon=True,
+            name="auto-next-v2-warm",
+        ).start()
+
+    def _warm_auto_next_v2_pool(self, generation: int | None = None) -> None:
+        """Background body: download + embed upcoming queue tracks.
+
+        Re-reads the live client queue each step (a refresh may land
+        mid-pass) and stops when the generation moves (disable/reload)
+        or the per-pass limit is hit. Never raises.
+        """
+        if not self._warm_lock.acquire(blocking=False):
+            return  # a pass is already running; it re-reads the live queue
+        try:
+            engine = self._ensure_auto_next_v2_engine()
+            if not engine.is_ready():
+                return
+            attempted: set[str] = set()
+            while len(attempted) < AUTO_NEXT_V2_WARM_LIMIT:
+                if not self._auto_next_v2_enabled:
+                    return
+                if (
+                    generation is not None
+                    and generation != self._auto_next_v2_generation
+                ):
+                    return
+                candidate = next(
+                    (
+                        track.video_id
+                        for track in list(self.client.queue)
+                        if track.video_id not in attempted
+                        and not self._auto_next_v2_store.has_embedding(
+                            track.video_id, engine.model_id
+                        )
+                    ),
+                    None,
+                )
+                if candidate is None:
+                    return
+                attempted.add(candidate)
+                cache = getattr(self.client, "cache", None)
+                if cache is not None and cache.path_for(candidate) is None:
+                    self.client.prefetch(candidate)
+                self._embed_current(candidate, generation)
+        finally:
+            self._warm_lock.release()
+
+    def set_feedback(self, video_id: str, kind: str) -> dict:
+        """Record an explicit like/dislike (or clear) for a track.
+
+        ``video_id`` defaults to the currently playing track. Pressing the
+        same rating again clears it, exactly like the TUI/CLI keys.
+        Recorded even while auto-next-v2 is off — it seeds the preference
+        vector for when it is enabled. Returns ``{video_id, rating,
+        auto_next_v2_enabled}`` where ``rating`` is the resulting latest rating.
+        """
+        if kind not in ("like", "dislike", "clear"):
+            raise PlayerError(f"unknown feedback kind: {kind!r}")
+        target = video_id or self._current_video_id or self.last_video_id
+        if not target:
+            raise PlayerError("nothing is playing — cannot rate a track")
+        current_rating = self._auto_next_v2_store.latest_rating(target)
+        if kind == "clear" or kind == current_rating:
+            self._auto_next_v2_store.record_feedback(target, "clear")
+            rating: str | None = None
+        else:
+            self._auto_next_v2_store.record_feedback(target, kind)
+            rating = kind
+        self._invalidate_auto_next_v2_queue()
+        return {
+            "video_id": target,
+            "rating": rating,
+            "auto_next_v2_enabled": self._auto_next_v2_enabled,
+        }
+
+    def _log_listening_outcome(self, reason: str) -> None:
+        """Record how the outgoing track was listened to (once per play).
+
+        Natural end logs ``complete``; a manual next logs ``skip`` only for
+        an early exit (<30 s and <25%), or ``complete`` when ≥90% was
+        listened; anything in between logs nothing.
+        """
+        video_id = self._current_video_id or self.last_video_id
+        if not video_id:
+            return
+        token = (video_id, self._current_started_at)
+        if self._outcome_token == token:
+            return
+        self._outcome_token = token
+        player = self.client.player
+        listened = float(getattr(player, "position", 0.0) or 0.0)
+        duration = _duration_seconds(getattr(player, "duration", None))
+        current = self.client.current
+        if duration is None and current is not None:
+            duration = _duration_seconds(getattr(current, "duration", None))
+        fraction = listened / duration if duration else None
+        kind: str | None = None
+        if reason == "natural":
+            kind = "complete"
+        elif reason == "manual":
+            if listened < SKIP_MAX_SECONDS and (
+                fraction is None or fraction < SKIP_MAX_FRACTION
+            ):
+                kind = "skip"
+            elif fraction is not None and fraction >= COMPLETE_MIN_FRACTION:
+                kind = "complete"
+        if kind is not None:
+            self._auto_next_v2_store.record_feedback(
+                video_id,
+                kind,
+                listened_seconds=listened,
+                duration=duration,
+            )
+            self._invalidate_auto_next_v2_queue()
 
     def remove_download(self, video_id: str) -> None:
         """Delete one offline download (audio file and its index entry)."""
@@ -335,22 +727,32 @@ class PlaybackSession:
     def _prefetch_next(self) -> None:
         """Download the next up-next track ahead of auto-advance, if used.
 
-        Only the immediate N+1 track (``queue[0]``) is fetched, never the
-        whole queue, and only while auto-next is on. Runs in a background
-        thread so the download never blocks playback. Best-effort:
-        :meth:`client.prefetch` swallows failures.
+        Only the immediate N+1 track is fetched, never the whole queue, and
+        only while auto-next is on. When the auto-next-v2 gate is open and auto-next-v2
+        picks exist that is the auto-next-v2 top pick (what will actually play),
+        not blindly ``queue[0]``; otherwise ``queue[0]`` as before. Runs in
+        a background thread so the download never blocks playback.
+        Best-effort: :meth:`client.prefetch` swallows failures.
         """
         # Loop mode replays the current track on end; it never advances to
-        # queue[0], so a speculative download there would be wasted network.
+        # the next track, so a speculative download there would be wasted.
         if not self.auto_next or self.client.loop:
             return
         if self._next_queue:
             target = self._next_queue[0].video_id
-        elif self._downloads_context or not self.client.queue:
+        elif self._downloads_context:
             # Inside Downloads every candidate is already cached locally.
             return
         else:
-            target = self.client.queue[0].video_id
+            target = ""
+            if self._auto_next_v2_gate_open():
+                auto_next_v2_picks = self._auto_next_v2_picks()
+                if auto_next_v2_picks:
+                    target = auto_next_v2_picks[0]
+            if not target and self.client.queue:
+                target = self.client.queue[0].video_id
+            if not target:
+                return
         threading.Thread(
             target=self.client.prefetch, args=(target,), daemon=True, name="prefetch"
         ).start()
@@ -373,32 +775,45 @@ class PlaybackSession:
 
         threading.Thread(
             target=_load_up_next_safe,
-            args=(self.client, video_id, is_stale),
+            args=(self.client, video_id, is_stale, self._kick_auto_next_v2_warm),
             daemon=True,
             name="up-next",
         ).start()
 
     def on_track_end(self) -> None:
+        self._log_listening_outcome("natural")
         self.client.current = None
         if self.auto_next:
-            self.next_track()
+            self.next_track(reason="natural")
 
-    def next_track(self) -> PlaylistTrack | None:
+    def next_track(self, reason: str = "manual") -> PlaylistTrack | None:
         """Play the next track, refilling the queue when it runs dry.
 
         A manually queued track (see :meth:`queue_add`) always plays first;
         it may interrupt a Downloads walk, which then resumes where it left
         off. Playing from the Downloads list wraps to the first track at the
-        end, so the list plays continuously like a normal playlist. Otherwise
-        the active playlist loops, then a radio refill off the last played
-        track. Returns ``None`` when there is nothing to play anywhere;
+        end, so the list plays continuously like a normal playlist. When
+        auto-next-v2 is on (and no explicit playlist is mid-play), the auto-next-v2
+        pick reranks the current YouTube queue (plus liked tracks) and
+        replaces the watch-queue pop, the playlist-loop refill and the
+        radio refill below; with auto-next-v2 off — or no embedded candidate —
+        exactly those classic fallbacks run, in their classic order.
+
+        ``reason="manual"`` (the daemon's ``next`` command, the default)
+        logs a listening outcome for the outgoing track; ``"natural"``
+        comes from :meth:`on_track_end`, which already logged ``complete``.
+        Returns ``None`` when there is nothing to play anywhere;
         stream-resolution errors propagate.
         """
+        self._log_listening_outcome(reason)
         client = self.client
         if self._next_queue:
             return self._pop_manual(0)
         if self._downloads_context:
             return self._next_download()
+        v2_pick = self._next_auto_next_v2_track()
+        if v2_pick is not None:
+            return v2_pick
         if not client.queue:
             client.loop_playlist()
         if not client.queue and self.last_video_id:
@@ -406,11 +821,246 @@ class PlaybackSession:
                 client.load_queue(self.last_video_id, radio=True)
             except PlayerError:
                 pass
+            else:
+                self._kick_auto_next_v2_warm()  # embed the fresh radio tracks for later
         if not client.queue:
             return None
         track = client.next()
         self.record(self.client.current)  # type: ignore[arg-type]
         return track
+
+    def _auto_next_v2_gate_open(self) -> bool:
+        """Whether auto-next-v2 currently decides what plays next.
+
+        Auto-next v2 on, engine ready, and — for an explicit playlist/album play
+        — its queued remainder exhausted. The Up-Next panel and
+        :meth:`_next_auto_next_v2_track` share this gate so the panel always
+        shows what will actually play.
+        """
+        if not self._auto_next_v2_enabled:
+            return False
+        if self._playlist_context and self.client.queue:
+            return False
+        return bool(self._ensure_auto_next_v2_engine().is_ready())
+
+    def _auto_next_v2_candidate_ids(
+        self, embeddings: dict, current_id: str
+    ) -> list[str]:
+        """The auto-next-v2 candidate pool: embedded tracks from the CURRENT
+        YouTube queue, plus embedded liked tracks (latest rating ==
+        ``"like"``, not current) injected alongside them.
+
+        This is the core redesign: auto-next-v2 reranks what YouTube already
+        queued (plus the user's own likes) instead of picking from every
+        locally indexed track ever accumulated in the store. Queue tracks
+        without an embedding yet are not candidates — warming embeds them
+        in the background and they join the pool on later passes; until
+        then auto-next-v2 yields nothing (or only liked tracks) and the classic
+        queue order plays.
+        """
+        candidates: list[str] = []
+        seen: set[str] = set()
+        for track in self.client.queue:
+            video_id = track.video_id
+            if video_id in embeddings and video_id not in seen:
+                seen.add(video_id)
+                candidates.append(video_id)
+        for video_id, rating in self._auto_next_v2_store.latest_ratings().items():
+            if (
+                rating == "like"
+                and video_id != current_id
+                and video_id in embeddings
+                and video_id not in seen
+            ):
+                seen.add(video_id)
+                candidates.append(video_id)
+        return candidates
+
+    @staticmethod
+    def _normalised_artists(artists) -> set[str]:
+        return {name.strip().lower() for name in artists if name and name.strip()}
+
+    def _recent_artists(self) -> set[str]:
+        """Artists of the recently played tracks (one history read)."""
+        artists: set[str] = set()
+        for played in self._history.recent(RECENT_TRACK_LIMIT):
+            artists.update(self._normalised_artists(played.artists))
+        return artists
+
+    def _candidate_artists(self, video_id: str) -> set[str]:
+        """A candidate's artists: the queue entry's own metadata when it is
+        queued, else the best known metadata (cache/history) for a liked
+        track."""
+        for track in self.client.queue:
+            if track.video_id == video_id:
+                return self._normalised_artists(track.artists)
+        _title, artists, _duration = self._track_meta(video_id)
+        return self._normalised_artists(artists)
+
+    def _auto_next_v2_picks(self) -> list[str]:
+        """Ranked auto-next-v2 candidates, best first (cached until inputs change).
+
+        Candidates are restricted (see :meth:`_auto_next_v2_candidate_ids`) to the
+        current YouTube queue plus liked tracks; raw Rocchio scores come
+        from :func:`scored_auto_next_v2_picks` over the full embedding store (the
+        preference vector still needs every exemplar), then the session
+        subtracts :data:`SAME_ARTIST_PENALTY` for candidates sharing an
+        artist with a recently played track, re-sorts, and MMR-diversifies
+        the top window. On every :data:`AUTO_NEXT_V2_LIKE_EVERY`th auto-next-v2 play the
+        liked subsequence (in ranked order) is tried first.
+        """
+        if not self._auto_next_v2_gate_open():
+            return []
+        current = self.client.current
+        current_id = (
+            current.video_id
+            if current is not None
+            else (self._current_video_id or self.last_video_id)
+        )
+        # The cache key also carries the live queue signature, the current
+        # track, and the interleave counter: a queue that lands (or changes)
+        # after a prefetch computed picks must not be stuck with them, and
+        # liked-first ordering flips with the counter. Embedding/feedback
+        # arrivals still invalidate via the version bump.
+        cache_key = (
+            self._auto_next_v2_cache_version,
+            tuple(track.video_id for track in self.client.queue),
+            current_id,
+            self._auto_next_v2_play_count % AUTO_NEXT_V2_LIKE_EVERY,
+        )
+        if (
+            self._auto_next_v2_cache is not None
+            and self._auto_next_v2_cache[0] == cache_key
+        ):
+            return self._auto_next_v2_cache[1]
+        engine = self._ensure_auto_next_v2_engine()
+        embeddings = self._auto_next_v2_store.all_embeddings(engine.model_id)
+        picks: list[str] = []
+        excluded: set[str] = set()
+        if len(embeddings) >= 2:
+            candidate_ids = self._auto_next_v2_candidate_ids(embeddings, current_id)
+            if candidate_ids:
+                scored = scored_auto_next_v2_picks(
+                    embeddings,
+                    self._auto_next_v2_store.feedback_events(),
+                    current_video_id=current_id,
+                    candidate_ids=candidate_ids,
+                    recent_video_ids=self._recent_video_ids,
+                )
+                recent_artists = self._recent_artists()
+                if recent_artists and scored:
+                    scored = [
+                        (
+                            video_id,
+                            score
+                            - (
+                                SAME_ARTIST_PENALTY
+                                if self._candidate_artists(video_id) & recent_artists
+                                else 0.0
+                            ),
+                        )
+                        for video_id, score in scored
+                    ]
+                    scored.sort(key=lambda item: (-item[1], item[0]))
+                picks = [
+                    video_id
+                    for video_id, _score in diversify_scored(embeddings, scored)
+                ]
+                if self._auto_next_v2_play_count % AUTO_NEXT_V2_LIKE_EVERY == (
+                    AUTO_NEXT_V2_LIKE_EVERY - 1
+                ):
+                    liked_ids = {
+                        vid
+                        for vid, rating in self._auto_next_v2_store.latest_ratings().items()
+                        if rating == "like"
+                    }
+                    picks = [vid for vid in picks if vid in liked_ids] + [
+                        vid for vid in picks if vid not in liked_ids
+                    ]
+                # Embedded candidates auto-next-v2 filtered out (dislikes etc.) must
+                # not reappear in the panel's unembedded "rest" section.
+                excluded = set(candidate_ids) - set(picks)
+        tracks = []
+        for video_id in picks[:AUTO_NEXT_V2_QUEUE_DISPLAY_LIMIT]:
+            # Prefer the queue entry's own metadata when queued (titles and
+            # artists are already at hand); liked tracks use cache/history.
+            queued = next(
+                (track for track in self.client.queue if track.video_id == video_id),
+                None,
+            )
+            if queued is not None:
+                tracks.append(queued)
+                continue
+            title, artists, duration = self._track_meta(video_id)
+            tracks.append(
+                PlaylistTrack(
+                    video_id=video_id,
+                    title=title,
+                    artists=artists,
+                    duration=duration,
+                )
+            )
+        self._auto_next_v2_cache = (cache_key, picks, tracks, excluded)
+        return picks
+
+    def _auto_next_v2_queue_tracks(self) -> list[PlaylistTrack]:
+        """The auto-next-v2-ranked Up-Next entries, or ``[]`` when auto-next-v2 gives
+        nothing (gate closed or no surviving candidate)."""
+        if not self._auto_next_v2_picks() or self._auto_next_v2_cache is None:
+            return []
+        return list(self._auto_next_v2_cache[2])
+
+    def _next_auto_next_v2_track(self) -> PlaylistTrack | None:
+        """Play the best auto-next-v2 candidate, or ``None`` to use the fallbacks.
+
+        Candidates whose playback fails are skipped in favour of the
+        next-ranked one (on a liked-first play, failing liked tracks fall
+        through to the normal order). A successful queue candidate is
+        removed from ``client.queue`` so it cannot be offered again; a
+        liked candidate outside the queue leaves the queue untouched. Only
+        successful plays advance the liked-interleave counter.
+        """
+        for video_id in self._auto_next_v2_picks():
+            title, artists, duration = self._track_meta(video_id)
+            try:
+                stream = self.client.play_video(video_id, title)
+            except PlayerError:
+                continue
+            self._playlist_context = False
+            self._auto_next_v2_play_count += 1
+            for position, queued in enumerate(self.client.queue):
+                if queued.video_id == video_id:
+                    del self.client.queue[position]
+                    break
+            self.record(stream)
+            return PlaylistTrack(
+                video_id=video_id,
+                title=stream.title or title,
+                artists=list(stream.artists) or artists,
+                duration=_duration_seconds(getattr(stream, "duration", None))
+                or duration,
+            )
+        return None
+
+    def _track_meta(self, video_id: str) -> tuple[str, list[str], float | None]:
+        """Best known metadata for a auto-next-v2 candidate (cache, then history)."""
+        cache = getattr(self.client, "cache", None)
+        if cache is not None:
+            cached = cache.lookup(video_id)
+            if cached is not None:
+                return (
+                    cached.title,
+                    list(cached.artists),
+                    _duration_seconds(cached.duration),
+                )
+        for played in self._history.recent(500):
+            if played.video_id == video_id:
+                return (
+                    played.title,
+                    list(played.artists),
+                    _duration_seconds(played.duration),
+                )
+        return video_id, [], None
 
     def _next_download(self) -> PlaylistTrack | None:
         """Play the next track in the Downloads snapshot, wrapping to the first
@@ -537,6 +1187,13 @@ class PlaybackSession:
             "muted": player.muted,
             "loop": self.client.loop,
             "auto_next": self.auto_next,
+            "auto_next_v2": self._auto_next_v2_enabled,
+            "auto_next_v2_ready": self._auto_next_v2_ready(),
+            "rating": (
+                self._auto_next_v2_store.latest_rating(current.video_id)
+                if current is not None
+                else None
+            ),
             "queue": self.queue(),
         }
 
@@ -556,17 +1213,47 @@ class PlaybackSession:
         self._next_queue = []
         self._downloads_context = None
         self._downloads_pos = None
+        self._playlist_context = False
         return dropped
 
     def queue(self) -> list[dict]:
-        """The Up-Next view: manual queue first, then the auto queue."""
+        """The Up-Next view: manual queue first, then what actually plays next.
+
+        Inside Downloads that is the Downloads remainder; while auto-next-v2
+        is active (and not suppressed by an explicit playlist) it is the
+        auto-next-v2-ranked candidates (embedded queue tracks plus injected liked
+        tracks) followed by the not-yet-embedded YouTube queue in its
+        original order — the same ranking :meth:`_next_auto_next_v2_track` plays
+        from; otherwise the client's auto (watch/playlist) queue.
+        """
         if self._downloads_context:
             source: list[PlaylistTrack | DownloadedTrack] = [
                 *self._next_queue,
                 *self._downloads_up_next(),
             ]
         else:
-            source = [*self._next_queue, *self.client.queue]
+            v2_queue = self._auto_next_v2_queue_tracks()
+            if v2_queue:
+                # Ranked (embedded) candidates first — those are what
+                # auto-advance will play — then the not-yet-embedded
+                # YouTube queue tracks in their original order. As
+                # background warming embeds them, they move up into the
+                # ranked section.
+                ranked_ids = set(self._auto_next_v2_picks())
+                excluded = (
+                    self._auto_next_v2_cache[3]
+                    if self._auto_next_v2_cache is not None
+                    else set()
+                )
+                rest = [
+                    track
+                    for track in self.client.queue
+                    if track.video_id not in ranked_ids
+                    and track.video_id not in excluded
+                ]
+                source = [*self._next_queue, *v2_queue, *rest]
+            else:
+                source = [*self._next_queue, *self.client.queue]
         return [self._queue_entry(track) for track in source]
 
     def _downloads_up_next(self) -> list[DownloadedTrack]:
@@ -603,6 +1290,9 @@ class PlaybackSession:
         }
 
     def close(self) -> None:
+        self._auto_next_v2_generation += 1
+        self._drop_auto_next_v2_engine()
         self.client.close()
         self._history.close()
         self._settings.close()
+        self._auto_next_v2_store.close()

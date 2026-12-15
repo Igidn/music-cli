@@ -45,8 +45,10 @@ class NowPlaying(Widget):
                     id="np-subtitle",
                 )
             yield Static("♪ ♪ ♪", id="np-lyric")
+            yield Static("", id="np-rating", classes="hidden")
             yield Static("Loop", id="np-loop", classes="off")
             yield Static("Auto", id="np-auto", classes="off")
+            yield Static("Auto-next v2", id="np-auto-next-v2", classes="off")
             yield Static("", id="np-volume")
             yield Static("--:-- / --:--", id="np-time")
         yield Waveform(id="np-waveform")
@@ -81,6 +83,7 @@ class NowPlaying(Widget):
         if (title, subtitle) != self._track_key:
             self._track_key = (title, subtitle)
             self._waveform_started = False
+            self.set_rating(None)
             self._lyrics = []
             self._lyric_index = 0
             self.query_one("#np-lyric", Static).update("♪ ♪ ♪")
@@ -107,6 +110,7 @@ class NowPlaying(Widget):
         self.query_one("#np-progress", ProgressBar).update(progress=0, total=0)
         self.query_one("#np-time", Static).update("--:-- / --:--")
         self.query_one("#np-lyric", Static).update("♪ ♪ ♪")
+        self.set_rating(None)
         self.query_one(Waveform).set_active(False)
         self._render_icon()
 
@@ -148,11 +152,29 @@ class NowPlaying(Widget):
             text += " · muted"
         self.query_one("#np-volume", Static).update(text)
 
-    def set_modes(self, auto_next: bool, loop: bool) -> None:
+    def set_modes(
+        self, auto_next: bool, loop: bool, auto_next_v2: bool = False
+    ) -> None:
         self.query_one("#np-loop", Static).set_classes(("on",) if loop else ("off",))
         self.query_one("#np-auto", Static).set_classes(
             ("on",) if auto_next else ("off",)
         )
+        self.query_one("#np-auto-next-v2", Static).set_classes(
+            ("on",) if auto_next_v2 else ("off",)
+        )
+
+    def set_rating(self, rating: str | None) -> None:
+        """Show ♥ Liked / ✕ Disliked for the current track; hidden if unrated."""
+        widget = self.query_one("#np-rating", Static)
+        if rating == "like":
+            widget.update("♥ Liked")
+            widget.set_classes(("liked",))
+        elif rating == "dislike":
+            widget.update("✕ Disliked")
+            widget.set_classes(("disliked",))
+        else:
+            widget.update("")
+            widget.set_classes(("hidden",))
 
     def _render_icon(self) -> None:
         icon = self.query_one("#np-icon", Static)

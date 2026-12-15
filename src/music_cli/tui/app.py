@@ -31,6 +31,7 @@ from textual.worker import Worker, WorkerState
 from music_cli import ipc
 from music_cli.client import MusicClient
 from music_cli.storage.state import (
+    SETTING_AUTO_NEXT_V2,
     SETTING_THEME,
     PlayHistoryStore,
     SettingsStore,
@@ -166,6 +167,9 @@ class MainScreen(Screen[None]):
         "plus",
         "m",
         "ctrl+d",
+        "L",
+        "D",
+        "S",
         "left",
         "right",
         "q",
@@ -229,6 +233,9 @@ class MusicTUI(App[None]):
         Binding("m", "toggle_mute", "Mute"),
         Binding("s", "add_to_playlist", "Add to playlist"),
         Binding("ctrl+d", "download_track", "Download track"),
+        Binding("L", "like_track", "Like"),
+        Binding("D", "dislike_track", "Dislike"),
+        Binding("S", "toggle_auto_next_v2", "Auto-next v2"),
         Binding("q", "detach", "Quit"),
         Binding("ctrl+q", "quit", "Quit & stop", priority=True),
         Binding("escape", "focus_results", show=False),
@@ -275,6 +282,9 @@ class MusicTUI(App[None]):
         # where the matching "finished" never arrives).
         self._download_track_id: str | None = None
         self._auto_next = True
+        self._auto_next_v2 = False
+        self._auto_next_v2_ready = False
+        self._rating: str | None = None
         self._loop_enabled = False
         self._volume = 80
         self._muted = False
@@ -778,10 +788,38 @@ class MusicTUI(App[None]):
             now_playing.set_volume(self._volume, self._muted)
         if "auto_next" in data:
             self._auto_next = bool(data["auto_next"])
-            now_playing.set_modes(self._auto_next, self._loop_enabled)
+            now_playing.set_modes(
+                self._auto_next, self._loop_enabled, auto_next_v2=self._auto_next_v2
+            )
         if "loop" in data:
             self._loop_enabled = bool(data["loop"])
-            now_playing.set_modes(self._auto_next, self._loop_enabled)
+            now_playing.set_modes(
+                self._auto_next, self._loop_enabled, auto_next_v2=self._auto_next_v2
+            )
+        if "rating" in data or "auto_next_v2_enabled" in data:
+            # feedback reply: {video_id, rating, auto_next_v2_enabled}
+            rating = data.get("rating")
+            self._rating = rating if isinstance(rating, str) else None
+            now_playing.set_rating(self._rating)
+            if rating == "like":
+                message = "Liked"
+            elif rating == "dislike":
+                message = "Disliked"
+            else:
+                message = "Rating cleared"
+            if not data.get("auto_next_v2_enabled"):
+                message += " — auto-next-v2 is off, enable with `music-cli auto-next-v2 enable`"
+            self.set_status(message)
+        if "enabled" in data and "model_ready" in data:
+            # auto_next_v2_reload reply: {enabled, model_ready, indexed}
+            self._auto_next_v2 = bool(data["enabled"])
+            self._auto_next_v2_ready = bool(data["model_ready"])
+            now_playing.set_modes(
+                self._auto_next, self._loop_enabled, auto_next_v2=self._auto_next_v2
+            )
+            self.set_status(
+                "Auto-next v2 on" if self._auto_next_v2 else "Auto-next v2 off"
+            )
 
     def _on_download_finished(self, worker: Worker[dict]) -> None:
         """A download request settled: refresh the list and clear progress."""
@@ -872,8 +910,17 @@ class MusicTUI(App[None]):
         self._muted = bool(status.get("muted", self._muted))
         now_playing.set_volume(self._volume, self._muted)
         self._auto_next = bool(status.get("auto_next", self._auto_next))
+        self._auto_next_v2 = bool(status.get("auto_next_v2", self._auto_next_v2))
+        self._auto_next_v2_ready = bool(
+            status.get("auto_next_v2_ready", self._auto_next_v2_ready)
+        )
+        rating = status.get("rating", self._rating)
+        self._rating = rating if isinstance(rating, str) else None
+        now_playing.set_rating(self._rating)
         self._loop_enabled = bool(status.get("loop", self._loop_enabled))
-        now_playing.set_modes(self._auto_next, self._loop_enabled)
+        now_playing.set_modes(
+            self._auto_next, self._loop_enabled, auto_next_v2=self._auto_next_v2
+        )
         self._refresh_queue_from_status(status.get("queue") or [])
 
     def _refresh_queue_from_status(self, queue: list[dict]) -> None:
@@ -1292,6 +1339,29 @@ class MusicTUI(App[None]):
 
     def action_toggle_auto_next(self) -> None:
         self.state_worker({"cmd": "auto_next", "state": "toggle"})
+
+    def action_like_track(self) -> None:
+        self.state_worker({"cmd": "feedback", "kind": "like"})
+
+    def action_dislike_track(self) -> None:
+        self.state_worker({"cmd": "feedback", "kind": "dislike"})
+
+    def action_toggle_auto_next_v2(self) -> None:
+        """Toggle auto-next-v2 via the shared setting + a daemon auto_next_v2_reload.
+
+        Turning it on needs the downloaded model (``music-cli auto-next-v2
+        enable`` does that); turning it off always works immediately.
+        """
+        if not self._auto_next_v2:
+            from music_cli.auto_next_v2.model import model_is_downloaded
+
+            if not self._auto_next_v2_ready and not model_is_downloaded():
+                self.set_status(
+                    "Auto-next v2 model not downloaded — run `music-cli auto-next-v2 enable`"
+                )
+                return
+        self._settings_store.set(SETTING_AUTO_NEXT_V2, not self._auto_next_v2)
+        self.state_worker({"cmd": "auto_next_v2_reload"})
 
     def action_toggle_loop(self) -> None:
         self.state_worker({"cmd": "loop", "state": "toggle"})

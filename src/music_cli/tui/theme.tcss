@@ -453,7 +453,9 @@ Screen.-narrow #np-lyric {
 }
 
 #np-loop,
-#np-auto {
+#np-auto,
+#np-auto-next-v2,
+#np-rating {
     width: auto;
     margin-right: 1;
     color: $text-muted;
@@ -461,8 +463,21 @@ Screen.-narrow #np-lyric {
 }
 
 #np-loop.on,
-#np-auto.on {
+#np-auto.on,
+#np-auto-next-v2.on {
     color: $accent-lighten-1;
+}
+
+#np-rating.liked {
+    color: $accent-lighten-1;
+}
+
+#np-rating.disliked {
+    color: $error;
+}
+
+#np-rating.hidden {
+    display: none;
 }
 
 Footer {

@@ -2098,6 +2098,122 @@ def test_search_empty_clears_results(monkeypatch):
     _run(scenario())
 
 
+def test_auto_next_v2_bindings_exist():
+    from music_cli.tui.app import MusicTUI
+
+    keys = {binding.key for binding in MusicTUI.BINDINGS}
+    assert {"L", "D", "S"} <= keys
+    assert callable(MusicTUI.action_like_track)
+    assert callable(MusicTUI.action_dislike_track)
+    assert callable(MusicTUI.action_toggle_auto_next_v2)
+
+
+def test_auto_next_v2_badges_follow_status(monkeypatch):
+    from music_cli.tui.app import MusicTUI
+    from music_cli.tui.components.now_playing import NowPlaying
+
+    install_daemon(monkeypatch)
+
+    async def scenario():
+        app = MusicTUI(make_client())
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _settle(pilot)
+            np = app.query_one(NowPlaying)
+
+            status = dict(STATUS)
+            status["auto_next_v2"] = True
+            status["auto_next_v2_ready"] = True
+            status["rating"] = "like"
+            _push(app, status)
+            assert np.query_one("#np-auto-next-v2").has_class("on")
+            rating = np.query_one("#np-rating")
+            assert str(rating.content) == "♥ Liked"
+            assert rating.has_class("liked")
+
+            status = dict(status)
+            status["rating"] = "dislike"
+            _push(app, status)
+            assert str(rating.content) == "✕ Disliked"
+            assert rating.has_class("disliked")
+
+            # Unrated hides the badge; a track change resets it too.
+            status = dict(status)
+            status["rating"] = None
+            status["track"] = {**status["track"], "video_id": "xyz"}
+            _push(app, status)
+            assert rating.has_class("hidden")
+
+    _run(scenario())
+
+
+def test_like_dislike_actions_send_feedback(monkeypatch):
+    from music_cli.tui.app import MusicTUI
+
+    fake = install_daemon(monkeypatch)
+
+    async def scenario():
+        app = MusicTUI(make_client())
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _settle(pilot)
+            app.action_like_track()
+            app.action_dislike_track()
+            await _settle(pilot)
+            feedback = [r for r in fake.requests if r["cmd"] == "feedback"]
+            assert feedback == [
+                {"cmd": "feedback", "kind": "like"},
+                {"cmd": "feedback", "kind": "dislike"},
+            ]
+
+    _run(scenario())
+
+
+def test_toggle_auto_next_v2_without_model_shows_enable_hint(monkeypatch):
+    from music_cli.tui.app import MusicTUI
+    from music_cli.tui.components.now_playing import NowPlaying
+
+    fake = install_daemon(monkeypatch)
+    monkeypatch.setattr(
+        "music_cli.auto_next_v2.model.model_is_downloaded", lambda: False
+    )
+
+    async def scenario():
+        app = MusicTUI(make_client())
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _settle(pilot)
+            app.action_toggle_auto_next_v2()
+            await _settle(pilot)
+            assert not [r for r in fake.requests if r["cmd"] == "auto_next_v2_reload"]
+            status_text = str(app.query_one(NowPlaying).query_one("#np-status").content)
+            assert "auto-next-v2 enable" in status_text
+
+    _run(scenario())
+
+
+def test_toggle_auto_next_v2_with_model_flips_setting_and_reloads(monkeypatch):
+    from music_cli.storage.state import SETTING_AUTO_NEXT_V2, SettingsStore
+    from music_cli.tui.app import MusicTUI
+
+    fake = install_daemon(monkeypatch)
+
+    async def scenario():
+        app = MusicTUI(make_client())
+        async with app.run_test(size=(120, 40)) as pilot:
+            await _settle(pilot)
+            status = dict(STATUS)
+            status["auto_next_v2_ready"] = True  # daemon says the model is present
+            _push(app, status)
+            app.action_toggle_auto_next_v2()
+            await _settle(pilot)
+            assert {"cmd": "auto_next_v2_reload"} in fake.requests
+            store = SettingsStore()
+            try:
+                assert store.get_bool(SETTING_AUTO_NEXT_V2) is True
+            finally:
+                store.close()
+
+    _run(scenario())
+
+
 def test_parse_lrc_synced_lines():
     from music_cli.yt.lyrics import parse_lrc
 

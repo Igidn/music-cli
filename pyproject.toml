@@ -19,6 +19,13 @@ dependencies = [
     "ytmusicapi>=1.12.2",
 ]
 
+[project.optional-dependencies]
+auto-next-v2 = [
+    "torch",
+    "transformers",
+    "huggingface-hub",
+]
+
 [project.scripts]
 music-cli = "music_cli:main"
 

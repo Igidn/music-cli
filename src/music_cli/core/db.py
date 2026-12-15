@@ -15,7 +15,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 def open_db(path: str | Path, *, check_same_thread: bool = False) -> sqlite3.Connection:
@@ -78,6 +78,9 @@ def _migrate(conn: sqlite3.Connection, current: int, target: int) -> None:
     if version < 2:
         _schema_v2(conn)
         version = 2
+    if version < 3:
+        _schema_v3(conn)
+        version = 3
     if version < target:
         raise NotImplementedError(f"No migration path from schema v{version}")
 
@@ -127,5 +130,36 @@ def _schema_v2(conn: sqlite3.Connection) -> None:
             duration REAL,
             downloaded_at REAL NOT NULL
         );
+        """
+    )
+
+
+def _schema_v3(conn: sqlite3.Connection) -> None:
+    """v3: auto-next-v2 state — per-track audio embeddings plus an append-only
+    feedback log (likes, dislikes, skips, completions). Embeddings are keyed
+    by (video_id, model_id) so a future model swap keeps old rows intact;
+    ratings are derived from the log (latest explicit event wins), never
+    stored as a mutable column.
+    """
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS track_embeddings (
+            video_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            dim INTEGER NOT NULL,
+            embedding BLOB NOT NULL,
+            embedded_at REAL NOT NULL,
+            PRIMARY KEY (video_id, model_id)
+        );
+        CREATE TABLE IF NOT EXISTS feedback_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            video_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            listened_seconds REAL,
+            duration REAL,
+            created_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_feedback_video
+            ON feedback_events (video_id, created_at);
         """
     )
