@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -42,6 +43,62 @@ class FakeExtractor:
         return StreamInfo(
             video_id=video_id, title=f"Stream {video_id}", stream_url="https://u"
         )
+
+
+class BlockingExtractor(FakeExtractor):
+    """Extractor whose resolve blocks until released (a slow network)."""
+
+    def __init__(self, *, artists=("Stream Artist",), duration=321.0):
+        super().__init__()
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self._artists = artists
+        self._duration = duration
+
+    def resolve(self, video_id):
+        self.resolved.append(video_id)
+        self.started.set()
+        self.release.wait(timeout=5)
+        return StreamInfo(
+            video_id=video_id,
+            title=f"Stream {video_id}",
+            stream_url="https://u",
+            artists=list(self._artists),
+            duration=self._duration,
+        )
+
+
+class FailingExtractor(FakeExtractor):
+    def resolve(self, video_id):
+        self.resolved.append(video_id)
+        raise PlayerError("network unavailable")
+
+
+class PlaceholderExtractor(FakeExtractor):
+    """Extractor that only ever resolves to the placeholder title."""
+
+    def resolve(self, video_id):
+        self.resolved.append(video_id)
+        return StreamInfo(video_id=video_id, title=video_id, stream_url="https://u")
+
+
+def wait_until(predicate, timeout=5.0):
+    """Poll ``predicate`` until it holds, failing after ``timeout`` seconds."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if predicate():
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError("condition not met within timeout")
+        time.sleep(0.01)
+
+
+def heal_in_flight(client):
+    return getattr(client, "_metadata_heals_in_flight", set())
+
+
+def heal_failed(client):
+    return getattr(client, "_metadata_heal_failed", set())
 
 
 class FakePlayer:
@@ -275,18 +332,128 @@ class TestCacheIntegration:
         assert client.current is stream
         assert len(client.player.played) == 1
 
-    def test_play_result_heals_placeholder_cached_title(self, client):
+    def test_play_result_returns_immediately_and_heals_placeholder_in_background(
+        self, client
+    ):
         seed_cache(client, title="abc")  # placeholder: title == video_id
-        stream = client.play_result(make_result("abc"))
-        assert stream.title == "Stream abc"
-        assert client.extractor.resolved == ["abc"]
-        assert client.cache.lookup("abc").title == "Stream abc"
+        extractor = BlockingExtractor()
+        client.extractor = extractor
+        try:
+            stream = client.play_result(make_result("abc"))
+            # Playback returned without waiting for the (blocked) resolve:
+            # the heal runs in the background and the placeholder is played.
+            assert extractor.started.wait(timeout=5)
+            assert not extractor.release.is_set()
+            assert stream.title == "abc"
+            assert client.current is stream
+            assert client.player.played == [stream]
+            assert client.cache.lookup("abc").title == "abc"
+            assert extractor.resolved == ["abc"]
 
-    def test_prepare_playable_heals_placeholder_cached_title(self, client):
-        seed_cache(client, title="abc")
-        stream = client.prepare_playable("abc")
-        assert stream.title == "Stream abc"
-        assert client.cache.lookup("abc").title == "Stream abc"
+            extractor.release.set()
+            wait_until(lambda: client.cache.lookup("abc").title == "Stream abc")
+            wait_until(lambda: not heal_in_flight(client))
+        finally:
+            extractor.release.set()
+
+        healed = client.cache.lookup("abc")
+        assert healed.title == "Stream abc"
+        assert healed.artists == ("Stream Artist",)
+        assert healed.duration == 321.0
+        assert extractor.resolved == ["abc"]
+
+        # A subsequent play returns the healed metadata, with no re-resolve.
+        client.current = None
+        replayed = client.play_result(make_result("abc"))
+        assert replayed.title == "Stream abc"
+        assert replayed.artists == ["Stream Artist"]
+        assert extractor.resolved == ["abc"]
+
+    def test_prepare_playable_returns_immediately_and_heals_placeholder_in_background(
+        self, client
+    ):
+        seed_cache(client, title="abc")  # placeholder: title == video_id
+        # A resolved duration of None keeps the cached duration (120.0).
+        extractor = BlockingExtractor(duration=None)
+        client.extractor = extractor
+        try:
+            stream = client.prepare_playable("abc")
+            assert extractor.started.wait(timeout=5)
+            assert not extractor.release.is_set()
+            assert stream.title == "abc"
+            assert client.player.played == []
+            assert client.cache.lookup("abc").title == "abc"
+
+            extractor.release.set()
+            wait_until(lambda: client.cache.lookup("abc").title == "Stream abc")
+            wait_until(lambda: not heal_in_flight(client))
+        finally:
+            extractor.release.set()
+
+        healed = client.cache.lookup("abc")
+        assert healed.title == "Stream abc"
+        assert healed.artists == ("Stream Artist",)
+        assert healed.duration == 120.0
+        assert extractor.resolved == ["abc"]
+
+        replayed = client.prepare_playable("abc")
+        assert replayed.title == "Stream abc"
+        assert replayed.artists == ["Stream Artist"]
+        assert extractor.resolved == ["abc"]
+
+    @pytest.mark.parametrize(
+        "extractor_type",
+        [FailingExtractor, PlaceholderExtractor],
+        ids=["raises", "returns-placeholder"],
+    )
+    def test_placeholder_heal_failure_is_remembered(self, client, extractor_type):
+        seed_cache(client, title="abc")  # placeholder: title == video_id
+        extractor = extractor_type()
+        client.extractor = extractor
+
+        stream = client.play_result(make_result("abc"))
+        assert stream.title == "abc"
+
+        wait_until(lambda: extractor.resolved == ["abc"])
+        wait_until(lambda: "abc" in heal_failed(client))
+        wait_until(lambda: not heal_in_flight(client))
+        assert client.cache.lookup("abc").title == "abc"
+
+        # The failure is remembered: later plays do not retry the network.
+        client.current = None
+        replayed = client.play_result(make_result("abc"))
+        assert replayed.title == "abc"
+        assert extractor.resolved == ["abc"]
+
+        prepared = client.prepare_playable("abc")
+        assert prepared.title == "abc"
+        assert extractor.resolved == ["abc"]
+
+    def test_non_placeholder_cached_track_spawns_no_heal(self, client):
+        seed_cache(client)  # real title: "Cached Title"
+
+        def heal_threads():
+            return {
+                thread
+                for thread in threading.enumerate()
+                if thread.name == "metadata-heal" and thread.is_alive()
+            }
+
+        baseline = heal_threads()
+        stream = client.play_result(make_result("abc"))
+        assert stream.title == "Cached Title"
+        assert client.extractor.resolved == []
+        assert heal_in_flight(client) == set()
+        assert heal_failed(client) == set()
+        assert heal_threads() <= baseline
+
+        client.current = None
+        prepared = client.prepare_playable("abc")
+        assert prepared.title == "Cached Title"
+        assert client.extractor.resolved == []
+        assert heal_in_flight(client) == set()
+        assert heal_failed(client) == set()
+        assert heal_threads() <= baseline
 
     def test_play_result_invalidates_broken_cache_and_redownloads(self, client):
         seed_cache(client)
