@@ -479,7 +479,8 @@ Screen.-narrow #np-lyric {
 }
 
 #np-rating.hidden,
-#np-score.hidden {
+#np-score.hidden,
+#np-auto.hidden {
     display: none;
 }
 

@@ -2126,6 +2126,12 @@ def test_auto_next_v2_badges_follow_status(monkeypatch):
             status["rating"] = "like"
             _push(app, status)
             assert np.query_one("#np-auto-next-v2").has_class("on")
+            # v2 replaces classic auto-next in the bar: the plain "Auto"
+            # badge is hidden while v2 is on, even though the classic
+            # switch underneath is on.
+            auto = np.query_one("#np-auto")
+            assert auto.has_class("hidden")
+            assert not auto.has_class("on")
             rating = np.query_one("#np-rating")
             assert str(rating.content) == "♥ Liked"
             assert rating.has_class("liked")
@@ -2142,6 +2148,13 @@ def test_auto_next_v2_badges_follow_status(monkeypatch):
             status["track"] = {**status["track"], "video_id": "xyz"}
             _push(app, status)
             assert rating.has_class("hidden")
+
+            # Turning v2 back off brings the classic "Auto" badge back.
+            status = dict(status)
+            status["auto_next_v2"] = False
+            _push(app, status)
+            assert np.query_one("#np-auto").has_class("on")
+            assert np.query_one("#np-auto-next-v2").has_class("off")
 
     _run(scenario())
 

@@ -159,9 +159,14 @@ class NowPlaying(Widget):
         self, auto_next: bool, loop: bool, auto_next_v2: bool = False
     ) -> None:
         self.query_one("#np-loop", Static).set_classes(("on",) if loop else ("off",))
-        self.query_one("#np-auto", Static).set_classes(
-            ("on",) if auto_next else ("off",)
-        )
+        # Auto-next-v2 replaces classic auto-next: while it is on, the
+        # classic "Auto" badge is hidden so the bar shows a single mode
+        # instead of two competing "auto" indicators.
+        auto = self.query_one("#np-auto", Static)
+        if auto_next_v2:
+            auto.set_classes(("hidden",))
+        else:
+            auto.set_classes(("on",) if auto_next else ("off",))
         self.query_one("#np-auto-next-v2", Static).set_classes(
             ("on",) if auto_next_v2 else ("off",)
         )
