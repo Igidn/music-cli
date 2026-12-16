@@ -1621,6 +1621,40 @@ class TestAutoNextV2:
         shown = [entry["video_id"] for entry in session.queue()]
         assert "good" not in shown
 
+    def test_queue_track_below_liked_floor_is_removed(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        # Likes at 0° and ~37° put the preference query at ~18°, with the
+        # liked floor at cosine ~0.85 (~32° away). Both queue tracks are in
+        # the current track's genre neighbourhood, but "bad" (-25°) sits
+        # below the floor, so it is removed from picks and the panel while
+        # "good" (~18°) stays.
+        seed_embeddings(
+            session.auto_next_v2_store,
+            {
+                "cur": (1.0, 0.0),
+                "liked-a": (1.0, 0.0),
+                "liked-b": (0.8, 0.6),
+                "good": (0.9511, 0.3090),
+                "bad": (0.9063, -0.4226),
+            },
+        )
+        client.queue = [make_track("good"), make_track("bad")]
+        session.set_feedback("liked-a", "like")
+        session.set_feedback("liked-b", "like")
+        picks = session._auto_next_v2_picks()
+        assert "bad" not in picks
+        assert picks[0] == "good"
+        assert "liked-a" in picks
+        shown = [entry["video_id"] for entry in session.queue()]
+        assert "bad" not in shown
+        assert shown[0] == "good"
+
     def test_warm_pool_embeds_youtube_queue_tracks(
         self, client, history, settings, tmp_path, monkeypatch
     ):

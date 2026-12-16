@@ -432,6 +432,44 @@ class TestRanking:
         assert ranked[0][0] == "clean"
         assert ranked[1][0] == "similar"
 
+    def test_candidates_below_liked_floor_are_removed(self):
+        # Two likes set the floor: the least similar like sits at cosine
+        # 0.9 to the query, so the floor is 0.9 - LIKED_FLOOR_MARGIN (0.8).
+        # "near" (0.85) survives, "bad" (0.7) is dropped instead of merely
+        # ranked last; both liked tracks survive (protected, and above the
+        # floor by construction).
+        embeddings = {
+            "liked-a": (1.0, 0.0),
+            "liked-b": (0.9, 0.4359),
+            "near": (0.85, 0.5268),
+            "bad": (0.7, 0.7141),
+        }
+        ranked = rank_candidates(
+            embeddings,
+            (1.0, 0.0),
+            ratings={"liked-a": "like", "liked-b": "like"},
+        )
+        ids = [vid for vid, _ in ranked]
+        assert ids == ["liked-a", "liked-b", "near"]
+
+    def test_liked_floor_needs_two_likes(self):
+        # One like makes the query *be* that track: no relative floor yet.
+        embeddings = {"liked": (1.0, 0.0), "unrelated": (0.0, 1.0)}
+        ranked = rank_candidates(embeddings, (1.0, 0.0), ratings={"liked": "like"})
+        assert [vid for vid, _ in ranked] == ["liked", "unrelated"]
+
+    def test_liked_floor_end_to_end_drops_unliked_candidates(self):
+        embeddings = {
+            "liked-a": (1.0, 0.0),
+            "liked-b": (1.0, 0.3),
+            "good": (1.0, 0.15),
+            "bad": (0.2, 1.0),
+        }
+        events = [event("liked-a", "like"), event("liked-b", "like")]
+        ids = ranked_auto_next_v2_picks(embeddings, events, now=NOW)
+        assert "bad" not in ids
+        assert set(ids) == {"liked-a", "liked-b", "good"}
+
     def test_liked_candidate_protected_from_negative_penalties(self):
         # Explicit-like protection: a liked candidate is exempt from both
         # the hard dislike filter (cos > 0.9 here) and the soft penalty.

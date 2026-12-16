@@ -19,6 +19,14 @@ penalties and the hard filter (an explicit like outranks inferred
 similarity to a disliked track); the recent-play fatigue penalty still
 applies to them.
 
+On top of the ranking, a candidate that scores clearly below *what the user
+already liked* is dropped instead of merely ranked last: once at least two
+liked tracks have embeddings, everything further than
+:data:`LIKED_FLOOR_MARGIN` below the least similar liked track is removed
+(the liked-floor filter in :func:`rank_candidates`). Ranked-last bad tracks
+still get played when the pool is short, which defeats the point of the
+preference model.
+
 :func:`rank_candidates` scores a (session-restricted) candidate pool; the
 session restricts candidates to the current YouTube queue plus liked
 tracks, applies its own same-artist penalty, then
@@ -70,6 +78,17 @@ RECENT_PENALTY = 0.3  # beta: max cosine to a recently played track
 # calibration against actual embeddings from users' caches before trusting
 # it; do not treat 0.9 as a measured constant.
 DISLIKE_HARD_THRESHOLD = 0.9
+# Hard floor derived from the user's own likes: a candidate whose cosine to
+# the preference vector sits more than this far below the least similar
+# explicitly liked track is removed outright instead of being ranked last
+# (a low-ranked track still plays whenever the pool runs short). Like
+# DISLIKE_HARD_THRESHOLD this margin is a v1 value, uncalibrated for real
+# CLAP cosines; CLAP cosines are compressed, so it is deliberately small.
+# The floor needs at least two liked tracks with embeddings: with a single
+# like the preference vector *is* that track, so "below the liked track"
+# would mean "anything that is not a near-duplicate" — meaningless.
+LIKED_FLOOR_MARGIN = 0.1
+LIKED_FLOOR_MIN_LIKES = 2
 # Greedy diversity (MMR) over the top scored candidates: each next pick
 # maximises score - DIVERSITY_LAMBDA * (max cosine to already-selected).
 DIVERSITY_LAMBDA = 0.25
@@ -139,6 +158,32 @@ def latest_recommendations(events: Iterable[FeedbackEvent]) -> dict[str, str]:
         if event.kind in ("rec_good", "rec_bad"):
             marks[event.video_id] = event.kind
     return marks
+
+
+def liked_score_floor(
+    embeddings: Mapping[str, Vector],
+    query: Vector,
+    ratings: Mapping[str, str],
+    *,
+    margin: float = LIKED_FLOOR_MARGIN,
+    min_likes: int = LIKED_FLOOR_MIN_LIKES,
+) -> float | None:
+    """Score floor implied by the tracks the user explicitly liked.
+
+    ``min(cos(like, query)) - margin`` over the liked tracks that have an
+    embedding, i.e. one notch below the least similar thing the user said
+    they liked. Returns ``None`` (no floor) with fewer than ``min_likes``
+    such tracks: a single like makes the query *be* that track, so every
+    other track would sit "below" it by construction.
+    """
+    similarities = [
+        cosine(embeddings[video_id], query)
+        for video_id, rating in ratings.items()
+        if rating == "like" and video_id in embeddings
+    ]
+    if len(similarities) < min_likes:
+        return None
+    return min(similarities) - margin
 
 
 def _decayed_weight(
@@ -344,6 +389,7 @@ def rank_candidates(
     negative_penalty: float = NEGATIVE_PENALTY,
     recent_penalty: float = RECENT_PENALTY,
     dislike_threshold: float = DISLIKE_HARD_THRESHOLD,
+    liked_floor_margin: float = LIKED_FLOOR_MARGIN,
 ) -> list[tuple[str, float]]:
     """Score candidates, best first.
 
@@ -358,10 +404,17 @@ def rank_candidates(
     other candidate whose cosine to an explicit dislike exceeds
     ``dislike_threshold`` (the conservative hard filter).
 
+    Liked floor: once at least :data:`LIKED_FLOOR_MIN_LIKES` liked tracks
+    have embeddings, a candidate whose cosine to ``query`` is more than
+    ``liked_floor_margin`` below the least similar liked track is removed
+    (see :func:`liked_score_floor`). The floor is taste, not repetition, so
+    it is applied to the raw query similarity before the penalties.
+
     Explicit-like protection: a candidate whose latest rating is ``like``
-    is exempt from the hard filter and the alpha penalty — an explicit
-    like outranks inferred similarity to a disliked/skipped track. The
-    recent-play penalty still applies. Returns ``(video_id, score)`` pairs
+    is exempt from the hard filter, the liked floor and the alpha penalty —
+    an explicit like outranks inferred similarity to a disliked/skipped
+    track. The recent-play penalty still applies. Returns
+    ``(video_id, score)`` pairs
     sorted by descending score, ties broken by video id for determinism.
 
     ``candidate_ids=None`` scores every embedding (the original pool);
@@ -391,6 +444,7 @@ def rank_candidates(
             weight = 1.0
         negative_exemplars.append((vector, weight))
     recent_vectors = [embeddings[vid] for vid in recent_video_ids if vid in embeddings]
+    floor = liked_score_floor(embeddings, query, ratings, margin=liked_floor_margin)
     if candidate_ids is None:
         pool = list(embeddings)
     else:
@@ -405,7 +459,10 @@ def rank_candidates(
             cosine(vector, dislike) > dislike_threshold for dislike in dislike_vectors
         ):
             continue
-        score = cosine(vector, query)
+        similarity = cosine(vector, query)
+        if not protected and floor is not None and similarity < floor:
+            continue
+        score = similarity
         if not protected and negative_exemplars:
             score -= negative_penalty * max(
                 weight * cosine(vector, neg) for neg, weight in negative_exemplars

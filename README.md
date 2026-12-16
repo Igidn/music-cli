@@ -93,7 +93,10 @@ Auto-next v2 reranks the current YouTube queue (plus tracks you liked) by
 comparing audio embeddings (LAION-CLAP), steered by your likes, dislikes,
 skips and completions. Ranking is restricted to the current track's
 embedding-space genre neighbourhood — including liked-track injection — and
-early skips decay with a 7-day half-life. Until queue tracks are embedded it
+early skips decay with a 7-day half-life. Tracks that score clearly below
+what you already liked (more than `LIKED_FLOOR_MARGIN` under the least
+similar liked track, once at least two liked tracks are embedded) are
+removed outright rather than played as filler. Until queue tracks are embedded it
 simply plays in YouTube order. Explicit likes/dislikes/clears are recorded
 even while v2 is off; implicit skips/completions are not logged while it is
 off. It is **off by default and costs nothing until enabled**:
