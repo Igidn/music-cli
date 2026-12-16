@@ -86,7 +86,7 @@ class TestSameGenreIds:
         assert SKIP_HALF_LIFE_SECONDS == 7 * 24 * 3600.0
         assert GENRE_MIN_SIMILARITY == 0.55
         assert GENRE_SIMILARITY_MARGIN == 0.12
-        assert GENRE_Z_THRESHOLD == 0.5
+        assert GENRE_Z_THRESHOLD == 1.0
         assert GENRE_MIN_REFERENCE == 8
 
     def test_close_neighbours_kept_other_genre_filtered(self):
@@ -171,8 +171,8 @@ class TestSameGenreIds:
             {f"ref{index}": vector(value) for index, value in enumerate(reference)}
         )
         embeddings["other_genre"] = vector(0.833)
-        embeddings["same_genre"] = vector(0.887)
-        # top - margin = 0.803 would keep both; the z-score cutoff (~0.85)
+        embeddings["same_genre"] = vector(0.9)
+        # top - margin = 0.803 would keep both; the z-score cutoff (~0.88)
         # keeps only the genuine neighbour.
         assert same_genre_ids(embeddings, "cur", ["other_genre", "same_genre"]) == [
             "same_genre"

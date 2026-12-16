@@ -48,7 +48,10 @@ SKIP_HALF_LIFE_SECONDS = 7 * 24 * 3600.0
 # the store is too small (or too uniform) to estimate a spread.
 GENRE_MIN_SIMILARITY = 0.55
 GENRE_SIMILARITY_MARGIN = 0.12
-GENRE_Z_THRESHOLD = 0.5
+# One standard deviation above the mean keeps roughly the top 10-15% of a
+# real library (a coherent same-genre cluster for CLAP); 0.5 kept ~a third
+# and let clearly unrelated liked tracks through.
+GENRE_Z_THRESHOLD = 1.0
 # Below this many embedded tracks the mean/spread estimate is too noisy to
 # trust, so the fixed margin is used instead (early in a library's life the
 # store is tiny anyway).
