@@ -6,12 +6,13 @@ feedback events, latest ratings, recently played ids) from the auto-next-v2 stor
 and asks :func:`rank_candidates` / :func:`pick_auto_next_v2` for a winner.
 
 Preference model: the query vector is built from **positives only**
-(explicit likes at weight 1.0, natural completions at a decaying 0.5).
-Dislikes and skips deliberately do not enter the vector — with several
-similar dislikes they can rotate it away from the whole liked cluster
-(the reported negative-score-for-a-liked-track bug). Negatives act at
-candidate level instead: a soft penalty plus the hard dislike filter in
-:func:`rank_candidates`. With no usable positive feedback the query falls
+(explicit likes at weight 1.0, recommendation-good marks at 0.75, natural
+completions at a decaying 0.5). Dislikes and skips deliberately do not
+enter the vector — with several similar dislikes they can rotate it away
+from the whole liked cluster (the reported negative-score-for-a-liked-track
+bug). Negatives act at candidate level instead: a soft penalty plus the
+hard dislike filter in :func:`rank_candidates` (skips, dislikes and
+recommendation-bad marks). With no usable positive feedback the query falls
 back to the last played track's embedding, i.e. "radio off this track, by
 sound". Explicitly liked candidates are protected from the negative
 penalties and the hard filter (an explicit like outranks inferred
@@ -38,6 +39,10 @@ LIKE_WEIGHT = 1.0
 COMPLETE_WEIGHT = 0.5
 COMPLETE_HALF_LIFE_SECONDS = 30 * 24 * 3600.0
 SKIP_HALF_LIFE_SECONDS = 7 * 24 * 3600.0
+# Recommendation-quality feedback (rec_good/rec_bad): weak exemplar weights
+# that steer the ranker without touching the track's like/dislike rating.
+RECOMMEND_GOOD_WEIGHT = 0.75
+RECOMMEND_BAD_WEIGHT = 0.75
 
 # Label-free "same genre" neighbourhood (see same_genre_ids). CLAP audio
 # cosines are compressed high (unrelated music still sits around 0.8), so a
@@ -120,6 +125,20 @@ def latest_ratings(events: Iterable[FeedbackEvent]) -> dict[str, str]:
         elif event.kind == "clear":
             ratings.pop(event.video_id, None)
     return ratings
+
+
+def latest_recommendations(events: Iterable[FeedbackEvent]) -> dict[str, str]:
+    """Latest recommendation-quality mark per track: ``rec_good`` or ``rec_bad``.
+
+    Separate from :func:`latest_ratings`: these never change a track's
+    like/dislike state, they only tell the ranker whether the picks it
+    made were good ones.
+    """
+    marks: dict[str, str] = {}
+    for event in events:
+        if event.kind in ("rec_good", "rec_bad"):
+            marks[event.video_id] = event.kind
+    return marks
 
 
 def _decayed_weight(
@@ -232,18 +251,24 @@ def preference_vector(
 ) -> tuple[float, ...] | None:
     """Positive-only query vector: normalize(sum(w*pos)).
 
-    Latest explicit likes contribute at full weight (no decay); each other
+    Latest explicit likes contribute at full weight (no decay); a track
+    marked as a good recommendation contributes :data:`RECOMMEND_GOOD_WEIGHT`
+    (never for a track whose latest rating is ``dislike``); each other
     track's completions contribute only their strongest decaying
     :data:`COMPLETE_WEIGHT` (30-day half-life), and never for a track whose
-    latest rating is ``like``/``dislike``. Dislikes and
-    skips are ignored here by design (see the module docstring) — they act
-    as candidate-level penalties in :func:`rank_candidates`. Tracks without
-    an embedding are ignored. Returns ``None`` when there are no usable
-    positives and no fallback embedding.
+    latest rating is ``like``/``dislike`` or whose latest recommendation mark
+    is ``rec_bad``. Positive evidence is max-aggregated per track, so a
+    track cannot be counted twice (like 1.0 > rec_good 0.75 > completion
+    0.5). Dislikes and skips are ignored here by design (see the module
+    docstring) — they act as candidate-level penalties in
+    :func:`rank_candidates`. Tracks without an embedding are ignored.
+    Returns ``None`` when there are no usable positives and no fallback
+    embedding.
     """
     now = time.time() if now is None else now
     event_list = list(events)
     ratings = latest_ratings(event_list)
+    recommendations = latest_recommendations(event_list)
     totals: list[float] | None = None
 
     def add(video_id: str, weight: float) -> None:
@@ -258,9 +283,18 @@ def preference_vector(
         for i, value in enumerate(vector):
             totals[i] += weight * value
 
+    positive_weights: dict[str, float] = {}
+
+    def add_positive(video_id: str, weight: float) -> None:
+        if weight > positive_weights.get(video_id, 0.0):
+            positive_weights[video_id] = weight
+
     for video_id, rating in ratings.items():
         if rating == "like":
-            add(video_id, LIKE_WEIGHT)
+            add_positive(video_id, LIKE_WEIGHT)
+    for video_id, mark in recommendations.items():
+        if mark == "rec_good" and ratings.get(video_id) != "dislike":
+            add_positive(video_id, RECOMMEND_GOOD_WEIGHT)
     # Completion evidence per track is its single strongest (latest)
     # decayed completion, not a sum over every completion — repeated plays
     # must not outweigh an explicit like arbitrarily. Tracks whose latest
@@ -268,17 +302,22 @@ def preference_vector(
     # tracks whose latest rating is "dislike" must not pull the query at
     # all, so neither adds completion weight. A cleared rating leaves no
     # entry in ``ratings``, so cleared tracks keep their completion
-    # evidence.
+    # evidence. A track marked as a bad recommendation does not add it
+    # either.
     completion_weights: dict[str, float] = {}
     for event in event_list:
         if event.kind != "complete":
             continue
         if ratings.get(event.video_id) in ("like", "dislike"):
             continue
+        if recommendations.get(event.video_id) == "rec_bad":
+            continue
         weight = _complete_weight(event.created_at, now)
         if weight > completion_weights.get(event.video_id, 0.0):
             completion_weights[event.video_id] = weight
     for video_id, weight in completion_weights.items():
+        add_positive(video_id, weight)
+    for video_id, weight in positive_weights.items():
         add(video_id, weight)
 
     if totals is not None:
@@ -443,6 +482,9 @@ def scored_auto_next_v2_picks(
     skipped track's weight is the strongest decayed weight among its skip
     events — and a skip is ignored entirely when the track's latest
     explicit rating is ``like`` (the like supersedes the older skip).
+    Tracks whose latest recommendation mark is ``rec_bad`` join the
+    negatives at :data:`RECOMMEND_BAD_WEIGHT` (soft penalty only, never the
+    hard filter), unless their latest explicit rating is ``like``.
     Dislikes join the negatives inside :func:`rank_candidates` via the
     ratings, at full weight regardless of any decayed skip weight.
     """
@@ -458,6 +500,11 @@ def scored_auto_next_v2_picks(
         )
         if weight > negative_weights.get(event.video_id, 0.0):
             negative_weights[event.video_id] = weight
+    for video_id, mark in latest_recommendations(event_list).items():
+        if mark != "rec_bad" or ratings.get(video_id) == "like":
+            continue
+        if RECOMMEND_BAD_WEIGHT > negative_weights.get(video_id, 0.0):
+            negative_weights[video_id] = RECOMMEND_BAD_WEIGHT
     negative_weights = {
         video_id: weight
         for video_id, weight in negative_weights.items()

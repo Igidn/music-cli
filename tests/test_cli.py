@@ -928,6 +928,8 @@ class TestAutoNextV2Commands:
         assert parse("auto-next-v2", "status", "--json").json is True
         assert parse("like").video_id is None
         assert parse("dislike", "--video-id", "v1").video_id == "v1"
+        assert parse("rec-good").video_id is None
+        assert parse("rec-bad", "--video-id", "v2").video_id == "v2"
 
     def test_enable_aborted_at_prompt_downloads_and_flips_nothing(
         self, monkeypatch, capsys
@@ -1088,6 +1090,17 @@ class TestAutoNextV2Commands:
         out = capsys.readouterr().out
         assert "Disliked v9" in out
         assert "auto-next-v2 enable" in out
+
+    def test_rec_good_reports_recommendation_quality(self, daemon, capsys):
+        daemon.data = {
+            "video_id": "abc",
+            "rating": None,
+            "recommendation": "rec_good",
+            "auto_next_v2_enabled": True,
+        }
+        assert cli.run(parse("rec-good")) == 0
+        assert daemon.requests == [{"cmd": "feedback", "kind": "rec_good"}]
+        assert "Recommendation marked good" in capsys.readouterr().out
 
     def test_settings_line_shows_auto_next_v2_only_when_on(self):
         base = {

@@ -829,19 +829,34 @@ class PlaybackSession:
             return
 
     def set_feedback(self, video_id: str, kind: str) -> dict:
-        """Record an explicit like/dislike (or clear) for a track.
+        """Record explicit feedback for a track (``video_id`` defaults to the
+        currently playing track).
 
-        ``video_id`` defaults to the currently playing track. Pressing the
+        ``like``/``dislike``/``clear`` rate the track itself; pressing the
         same rating again clears it, exactly like the TUI/CLI keys.
-        Recorded even while auto-next-v2 is off — it seeds the preference
-        vector for when it is enabled. Returns ``{video_id, rating,
-        auto_next_v2_enabled}`` where ``rating`` is the resulting latest rating.
+        ``rec_good``/``rec_bad`` instead rate the *recommendation*: they
+        steer the auto-next-v2 ranker (as a weak positive/negative
+        exemplar) without changing the track's like/dislike state. All of
+        it is recorded even while auto-next-v2 is off — it seeds the
+        preference vector for when it is enabled. Returns ``{video_id,
+        rating, auto_next_v2_enabled}`` plus ``recommendation`` for the
+        recommendation marks, where ``rating`` is the resulting latest
+        track rating.
         """
-        if kind not in ("like", "dislike", "clear"):
+        if kind not in ("like", "dislike", "clear", "rec_good", "rec_bad"):
             raise PlayerError(f"unknown feedback kind: {kind!r}")
         target = video_id or self._current_video_id or self.last_video_id
         if not target:
             raise PlayerError("nothing is playing — cannot rate a track")
+        if kind in ("rec_good", "rec_bad"):
+            self._auto_next_v2_store.record_feedback(target, kind)
+            self._invalidate_auto_next_v2_queue()
+            return {
+                "video_id": target,
+                "rating": self._auto_next_v2_store.latest_rating(target),
+                "recommendation": kind,
+                "auto_next_v2_enabled": self._auto_next_v2_enabled,
+            }
         current_rating = self._auto_next_v2_store.latest_rating(target)
         if kind == "clear" or kind == current_rating:
             self._auto_next_v2_store.record_feedback(target, "clear")

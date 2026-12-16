@@ -31,6 +31,7 @@ from music_cli.auto_next_v2.rank import (
     cosine,
     diversify_scored,
     latest_ratings,
+    latest_recommendations,
     normalize,
     pick_auto_next_v2,
     preference_vector,
@@ -314,6 +315,83 @@ class TestPreferenceVector:
         query = preference_vector(embeddings, events, now=NOW)
         # Track contributes only its full like weight (1.0), not 1.0 + 0.5.
         assert query == pytest.approx((0.5**0.5, 0.5**0.5))
+
+
+class TestRecommendationFeedback:
+    def test_latest_recommendation_mark_wins(self):
+        events = [
+            event("a", "rec_good"),
+            event("b", "rec_bad"),
+            event("a", "rec_bad"),  # later mark wins
+            event("b", "skip"),  # implicit events are not marks
+        ]
+        assert latest_recommendations(events) == {"a": "rec_bad", "b": "rec_bad"}
+
+    def test_rec_good_is_a_weak_positive(self):
+        embeddings = {"good": (1.0, 0.0)}
+        query = preference_vector(embeddings, [event("good", "rec_good")], now=NOW)
+        assert query == pytest.approx((1.0, 0.0))
+
+    def test_rec_good_does_not_double_count_a_like(self):
+        embeddings = {"good": (1.0, 0.0)}
+        liked = preference_vector(embeddings, [event("good", "like")], now=NOW)
+        both = preference_vector(
+            embeddings,
+            [event("good", "like"), event("good", "rec_good")],
+            now=NOW,
+        )
+        assert both == pytest.approx(liked)
+
+    def test_rec_good_ignored_for_disliked_track(self):
+        embeddings = {"bad": (1.0, 0.0), "liked": (0.0, 1.0)}
+        events = [
+            event("bad", "rec_good"),
+            event("bad", "dislike"),
+            event("liked", "like"),
+        ]
+        assert preference_vector(embeddings, events, now=NOW) == pytest.approx(
+            (0.0, 1.0)
+        )
+
+    def test_rec_bad_suppresses_completion_positive(self):
+        embeddings = {"done": (1.0, 0.0), "liked": (0.0, 1.0)}
+        events = [
+            event("done", "complete"),
+            event("done", "rec_bad"),
+            event("liked", "like"),
+        ]
+        assert preference_vector(embeddings, events, now=NOW) == pytest.approx(
+            (0.0, 1.0)
+        )
+
+    def test_rec_bad_demotes_similar_candidate(self):
+        # cand beats clean on cos-to-query alone (.95 > .90) but sits much
+        # closer to the bad pick (.82 vs .19), so the rec_bad alpha penalty
+        # flips the order.
+        embeddings = {
+            "anchor": (1.0, 0.0),
+            "bad": (0.6, 0.8),
+            "cand": (0.95, 0.3122),
+            "clean": (0.9, -0.4359),
+        }
+        events = [event("anchor", "like"), event("bad", "rec_bad")]
+        penalised = dict(scored_auto_next_v2_picks(embeddings, events, now=NOW))
+        unpenalised = dict(
+            scored_auto_next_v2_picks(embeddings, [event("anchor", "like")], now=NOW)
+        )
+        assert penalised["cand"] < unpenalised["cand"]
+        assert penalised["cand"] < penalised["clean"]
+        assert unpenalised["cand"] > unpenalised["clean"]
+
+    def test_rec_bad_ignored_for_liked_track(self):
+        embeddings = {"fav": (0.9, 0.4359), "other": (0.8, 0.6)}
+        events = [
+            event("fav", "like"),
+            event("fav", "rec_bad"),
+            event("other", "like"),
+        ]
+        ranked = scored_auto_next_v2_picks(embeddings, events, now=NOW)
+        assert ranked[0][0] == "fav"
 
 
 class TestRanking:

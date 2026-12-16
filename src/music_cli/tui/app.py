@@ -234,6 +234,8 @@ class MusicTUI(App[None]):
         Binding("ctrl+d", "download_track", "Download track"),
         Binding("L", "like_track", "Like"),
         Binding("D", "dislike_track", "Dislike"),
+        Binding("G", "recommend_good", "Rec good"),
+        Binding("B", "recommend_bad", "Rec bad"),
         Binding("q", "detach", "Quit"),
         Binding("ctrl+q", "quit", "Quit & stop", priority=True),
         Binding("escape", "focus_results", show=False),
@@ -807,11 +809,17 @@ class MusicTUI(App[None]):
                 auto_v2_mode=self._auto_v2_mode,
             )
         if "rating" in data or "auto_next_v2_enabled" in data:
-            # feedback reply: {video_id, rating, auto_next_v2_enabled}
+            # feedback reply: {video_id, rating, recommendation?,
+            # auto_next_v2_enabled}
             rating = data.get("rating")
             self._rating = rating if isinstance(rating, str) else None
             now_playing.set_rating(self._rating)
-            if rating == "like":
+            recommendation = data.get("recommendation")
+            if recommendation == "rec_good":
+                message = "Recommendation marked good"
+            elif recommendation == "rec_bad":
+                message = "Recommendation marked bad"
+            elif rating == "like":
                 message = "Liked"
             elif rating == "dislike":
                 message = "Disliked"
@@ -1414,6 +1422,14 @@ class MusicTUI(App[None]):
 
     def action_dislike_track(self) -> None:
         self.state_worker({"cmd": "feedback", "kind": "dislike"})
+
+    def action_recommend_good(self) -> None:
+        """Mark the current auto-next-v2 pick as a good recommendation."""
+        self.state_worker({"cmd": "feedback", "kind": "rec_good"})
+
+    def action_recommend_bad(self) -> None:
+        """Mark the current auto-next-v2 pick as a bad recommendation."""
+        self.state_worker({"cmd": "feedback", "kind": "rec_bad"})
 
     def action_toggle_loop(self) -> None:
         self.state_worker({"cmd": "loop", "state": "toggle"})

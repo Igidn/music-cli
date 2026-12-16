@@ -240,6 +240,8 @@ def register_subcommands(subparsers: argparse._SubParsersAction) -> None:
     for name, help_text in (
         ("like", "like the current track (or --video-id)"),
         ("dislike", "dislike the current track (or --video-id)"),
+        ("rec-good", "mark the current recommendation as good (or --video-id)"),
+        ("rec-bad", "mark the current recommendation as bad (or --video-id)"),
     ):
         feedback_parser = subparsers.add_parser(name, help=help_text)
         feedback_parser.add_argument(
@@ -1260,8 +1262,13 @@ def _auto_next_v2_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_feedback(args: argparse.Namespace) -> int:
-    """like/dislike: rate the current track (or --video-id) via the daemon."""
-    kind = "like" if args.command == "like" else "dislike"
+    """like/dislike/rec-good/rec-bad: mark the current track via the daemon."""
+    kind = {
+        "like": "like",
+        "dislike": "dislike",
+        "rec-good": "rec_good",
+        "rec-bad": "rec_bad",
+    }[args.command]
     _ensure_daemon(args)
     request: dict[str, Any] = {"cmd": "feedback", "kind": kind}
     if args.video_id:
@@ -1270,13 +1277,17 @@ def _cmd_feedback(args: argparse.Namespace) -> int:
     if data is None:
         return 1
     rating = data.get("rating")
-    label = (
-        "Liked"
-        if rating == "like"
-        else "Disliked"
-        if rating == "dislike"
-        else "Rating cleared"
-    )
+    recommendation = data.get("recommendation")
+    if recommendation == "rec_good":
+        label = "Recommendation marked good"
+    elif recommendation == "rec_bad":
+        label = "Recommendation marked bad"
+    elif rating == "like":
+        label = "Liked"
+    elif rating == "dislike":
+        label = "Disliked"
+    else:
+        label = "Rating cleared"
     _console.print(f"{label} {data.get('video_id') or ''}".strip())
     if not data.get("auto_next_v2_enabled"):
         _console.print(
@@ -1309,4 +1320,6 @@ _DISPATCH = {
     "auto-next-v2": _cmd_auto_next_v2,
     "like": _cmd_feedback,
     "dislike": _cmd_feedback,
+    "rec-good": _cmd_feedback,
+    "rec-bad": _cmd_feedback,
 }

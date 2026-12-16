@@ -251,13 +251,14 @@ def _apply_media_commands(
 
 
 def _feedback(session: PlaybackSession, request: dict) -> dict:
-    """Record a like/dislike/clear; defaults to the playing track server-side.
+    """Record a like/dislike/clear or a rec_good/rec_bad mark; defaults to the
+    playing track server-side.
 
     Deliberately not a superseding command: rating must never cancel an
     in-flight play/next.
     """
     kind = request.get("kind")
-    if kind not in ("like", "dislike", "clear"):
+    if kind not in ("like", "dislike", "clear", "rec_good", "rec_bad"):
         return {"ok": False, "error": f"unknown feedback kind: {kind!r}"}
     return {
         "ok": True,

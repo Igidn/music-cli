@@ -1506,6 +1506,26 @@ class TestAutoNextV2:
         with pytest.raises(PlayerError, match="unknown feedback kind"):
             session.set_feedback("cur", "meh")
 
+    def test_recommendation_feedback_leaves_track_rating_alone(
+        self, client, history, settings, tmp_path, monkeypatch
+    ):
+        _no_threads(monkeypatch)
+        session, _engine, _embedder = make_auto_next_v2_session(
+            client, history, settings, tmp_path
+        )
+        session.play_video("cur", "Current")
+        session.set_feedback("cur", "like")
+        data = session.set_feedback("cur", "rec_bad")
+        assert data == {
+            "video_id": "cur",
+            "rating": "like",
+            "recommendation": "rec_bad",
+            "auto_next_v2_enabled": True,
+        }
+        assert session.auto_next_v2_store.latest_rating("cur") == "like"
+        assert session.set_feedback("cur", "rec_good")["recommendation"] == "rec_good"
+        assert session.auto_next_v2_store.latest_rating("cur") == "like"
+
     def test_panel_shows_auto_next_v2_queue_and_matches_next_pick(
         self, client, history, settings, tmp_path, monkeypatch
     ):

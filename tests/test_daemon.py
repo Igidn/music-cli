@@ -150,6 +150,13 @@ class FakeSession:
     def set_feedback(self, video_id, kind):
         self._record("set_feedback", video_id, kind)
         target = video_id or "abc"
+        if kind in ("rec_good", "rec_bad"):
+            return {
+                "video_id": target,
+                "rating": self._ratings.get(target),
+                "recommendation": kind,
+                "auto_next_v2_enabled": self.auto_next_v2,
+            }
         current = self._ratings.get(target)
         rating = None if (kind == "clear" or kind == current) else kind
         if rating is None:
@@ -318,6 +325,14 @@ def test_feedback_unknown_kind_rejected(session):
     assert response["ok"] is False
     assert "unknown feedback kind" in response["error"]
     assert session.calls == []
+
+
+def test_recommendation_feedback_dispatch(session):
+    response = handle_request(session, {"cmd": "feedback", "kind": "rec_good"})
+    assert response["ok"] is True
+    assert response["data"]["recommendation"] == "rec_good"
+    assert response["data"]["rating"] is None
+    assert session.calls == [("set_feedback", ("", "rec_good"), {})]
 
 
 def test_auto_next_v2_reload_dispatch(session):

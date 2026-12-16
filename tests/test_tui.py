@@ -2107,11 +2107,13 @@ def test_auto_next_v2_bindings_exist():
     from music_cli.tui.app import MusicTUI
 
     keys = {binding.key for binding in MusicTUI.BINDINGS}
-    assert {"L", "D", "a"} <= keys
+    assert {"L", "D", "G", "B", "a"} <= keys
     # One Auto key for both modes: no separate v2 key any more.
     assert "S" not in keys
     assert callable(MusicTUI.action_like_track)
     assert callable(MusicTUI.action_dislike_track)
+    assert callable(MusicTUI.action_recommend_good)
+    assert callable(MusicTUI.action_recommend_bad)
     assert callable(MusicTUI.action_toggle_auto_next)
 
 
@@ -2222,11 +2224,15 @@ def test_like_dislike_actions_send_feedback(monkeypatch):
             await _settle(pilot)
             app.action_like_track()
             app.action_dislike_track()
+            app.action_recommend_good()
+            app.action_recommend_bad()
             await _settle(pilot)
             feedback = [r for r in fake.requests if r["cmd"] == "feedback"]
             assert feedback == [
                 {"cmd": "feedback", "kind": "like"},
                 {"cmd": "feedback", "kind": "dislike"},
+                {"cmd": "feedback", "kind": "rec_good"},
+                {"cmd": "feedback", "kind": "rec_bad"},
             ]
 
     _run(scenario())

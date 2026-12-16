@@ -68,6 +68,7 @@ music-cli login
 | `auto-next-v2 disable` / `auto-next-v2 disable --purge` | Turn auto-next-v2 off; `--purge` also deletes model, embeddings and feedback |
 | `auto-next-v2 status` | Show auto-next-v2 state, indexed tracks, likes/dislikes |
 | `like` / `dislike` | Rate the current track (or `--video-id <id>`) |
+| `rec-good` / `rec-bad` | Mark the current auto-next-v2 pick as a good/bad recommendation (trains the ranker without rating the track) |
 
 ## Keybindings
 
@@ -82,6 +83,7 @@ music-cli login
 | `+` / `-` | Volume |
 | `Ctrl+d` | Download current track |
 | `L` / `D` | Like / dislike current track |
+| `G` / `B` | Mark the current auto-next-v2 pick as a good / bad recommendation |
 | `q` | Quit, music keeps playing in the background |
 | `Ctrl+q` | Quit and stop playback |
 
