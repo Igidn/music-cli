@@ -8,6 +8,7 @@ import music_cli.cli as cli
 from music_cli import build_parser, ipc
 from music_cli.core.errors import PlayerError
 from music_cli.storage.state import (
+    SETTING_AUTO_NEXT_V2,
     SETTING_DISCORD_RPC,
     SETTING_DISCORD_RPC_APP_ID,
     PlayedTrack,
@@ -590,7 +591,9 @@ class TestPlaylists:
             "video_id": "v1",
         } in daemon.requests
 
-    def test_remove_works_when_daemon_is_not_running(self, fake_client, monkeypatch, capsys):
+    def test_remove_works_when_daemon_is_not_running(
+        self, fake_client, monkeypatch, capsys
+    ):
         def dead(request, timeout=30.0):
             raise PlayerError("the daemon is not running")
 
@@ -883,3 +886,241 @@ class TestRpc:
 
         assert self.read() == (True, APP_ID)
         assert "when the player starts" in capsys.readouterr().out
+
+
+class TestAutoNextV2Commands:
+    def seed_enabled(self, enabled):
+        store = SettingsStore()
+        store.set(SETTING_AUTO_NEXT_V2, enabled)
+        store.close()
+
+    def enabled(self):
+        store = SettingsStore()
+        try:
+            return store.get_bool(SETTING_AUTO_NEXT_V2, False)
+        finally:
+            store.close()
+
+    def patch_enable_seams(self, monkeypatch, downloads):
+        monkeypatch.setattr(
+            "music_cli.auto_next_v2.model.missing_auto_next_v2_dependencies", lambda: []
+        )
+        monkeypatch.setattr(
+            "music_cli.auto_next_v2.model.ensure_model_downloaded",
+            lambda: downloads.append(True),
+        )
+        monkeypatch.setattr(
+            cli,
+            "_reload_auto_next_v2",
+            lambda: {
+                "enabled": True,
+                "model_ready": True,
+                "indexed": 0,
+                "auto_next": False,
+            },
+        )
+
+    def test_grammar(self):
+        assert parse("auto-next-v2", "enable").auto_next_v2_command == "enable"
+        assert parse("auto-next-v2", "enable", "--yes").yes is True
+        args = parse("auto-next-v2", "disable", "--purge", "--yes")
+        assert args.purge is True and args.yes is True
+        assert parse("auto-next-v2", "status", "--json").json is True
+        assert parse("like").video_id is None
+        assert parse("dislike", "--video-id", "v1").video_id == "v1"
+        assert parse("rec-good").video_id is None
+        assert parse("rec-bad", "--video-id", "v2").video_id == "v2"
+
+    def test_enable_aborted_at_prompt_downloads_and_flips_nothing(
+        self, monkeypatch, capsys
+    ):
+        downloads = []
+        self.patch_enable_seams(monkeypatch, downloads)
+        monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+        assert cli.run(parse("auto-next-v2", "enable")) == 1
+        assert downloads == []
+        assert self.enabled() is False
+        assert "600 MB" in capsys.readouterr().out
+
+    def test_enable_yes_skips_prompt_downloads_and_flips(self, monkeypatch, capsys):
+        downloads = []
+        self.patch_enable_seams(monkeypatch, downloads)
+        assert cli.run(parse("auto-next-v2", "enable", "--yes")) == 0
+        assert downloads == [True]
+        assert self.enabled() is True
+        out = capsys.readouterr().out
+        assert "Auto-next v2 on" in out
+        assert "cached tracks are being indexed in the background" in out
+
+    def test_enable_without_daemon_says_background_on_next_start(
+        self, monkeypatch, capsys
+    ):
+        downloads = []
+        self.patch_enable_seams(monkeypatch, downloads)
+        monkeypatch.setattr(cli, "_reload_auto_next_v2", lambda: None)
+        assert cli.run(parse("auto-next-v2", "enable", "--yes")) == 0
+        assert downloads == [True]
+        assert self.enabled() is True
+        out = " ".join(capsys.readouterr().out.split())  # rich wraps long lines
+        assert "it will apply when the player next starts" in out
+        assert "cached tracks will be indexed in the background" in out
+
+    def test_enable_missing_extras_hints_and_downloads_nothing(
+        self, monkeypatch, capsys
+    ):
+        downloads = []
+        self.patch_enable_seams(monkeypatch, downloads)
+        monkeypatch.setattr(
+            "music_cli.auto_next_v2.model.missing_auto_next_v2_dependencies",
+            lambda: ["torch"],
+        )
+        assert cli.run(parse("auto-next-v2", "enable", "--yes")) == 1
+        assert downloads == []
+        assert self.enabled() is False
+        assert "music-cli[auto-next-v2]" in capsys.readouterr().err
+
+    def test_enable_download_failure_leaves_setting_off(self, monkeypatch, capsys):
+        downloads = []
+
+        def boom():
+            downloads.append(True)
+            raise RuntimeError("network down")
+
+        self.patch_enable_seams(monkeypatch, downloads)
+        monkeypatch.setattr(
+            "music_cli.auto_next_v2.model.ensure_model_downloaded", boom
+        )
+        assert cli.run(parse("auto-next-v2", "enable", "--yes")) == 1
+        assert downloads == [True]
+        assert self.enabled() is False
+        assert "network down" in capsys.readouterr().err
+
+    def test_disable_keeps_model_and_data(self, monkeypatch, tmp_path, capsys):
+        from music_cli.auto_next_v2.store import AutoNextV2Store
+
+        model_dir = tmp_path / "model"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text("{}")
+        monkeypatch.setattr("music_cli.auto_next_v2.model.model_dir", lambda: model_dir)
+        monkeypatch.setattr(cli, "_reload_auto_next_v2", lambda: None)
+        self.seed_enabled(True)
+        store = AutoNextV2Store()
+        store.upsert_embedding("v1", "fake", [1.0])
+        store.close()
+
+        assert cli.run(parse("auto-next-v2", "disable")) == 0
+        assert self.enabled() is False
+        assert model_dir.exists()
+        store = AutoNextV2Store()
+        try:
+            assert store.embedding_count() == 1
+        finally:
+            store.close()
+        assert "Auto-next v2 off" in capsys.readouterr().out
+
+    def test_disable_purge_deletes_model_and_rows(self, monkeypatch, tmp_path, capsys):
+        from music_cli.auto_next_v2.store import AutoNextV2Store
+
+        model_dir = tmp_path / "model"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text("{}")
+        monkeypatch.setattr("music_cli.auto_next_v2.model.model_dir", lambda: model_dir)
+        monkeypatch.setattr(cli, "_reload_auto_next_v2", lambda: None)
+        self.seed_enabled(True)
+        store = AutoNextV2Store()
+        store.upsert_embedding("v1", "fake", [1.0])
+        store.record_feedback("v1", "like")
+        store.close()
+
+        assert cli.run(parse("auto-next-v2", "disable", "--purge", "--yes")) == 0
+        assert self.enabled() is False
+        assert not model_dir.exists()
+        store = AutoNextV2Store()
+        try:
+            assert store.embedding_count() == 0
+            assert store.feedback_events() == []
+        finally:
+            store.close()
+        assert "deleted" in capsys.readouterr().out
+
+    def test_status_json(self, monkeypatch, capsys):
+        from music_cli.auto_next_v2.model import MODEL_KEY
+        from music_cli.auto_next_v2.store import AutoNextV2Store
+
+        monkeypatch.setattr(
+            "music_cli.auto_next_v2.model.model_is_downloaded", lambda: True
+        )
+        self.seed_enabled(True)
+        store = AutoNextV2Store()
+        store.upsert_embedding("v1", MODEL_KEY, [1.0])
+        # Embeddings under an old/different model key do not count.
+        store.upsert_embedding("v-old", "fake", [1.0])
+        store.record_feedback("v1", "like")
+        store.record_feedback("v2", "dislike")
+        store.close()
+
+        assert cli.run(parse("auto-next-v2", "status", "--json")) == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data["enabled"] is True
+        assert data["model_downloaded"] is True
+        assert data["indexed_tracks"] == 1
+        assert data["likes"] == 1
+        assert data["dislikes"] == 1
+
+    def test_like_sends_feedback_for_current_track(self, daemon, capsys):
+        daemon.data = {
+            "video_id": "abc",
+            "rating": "like",
+            "auto_next_v2_enabled": True,
+        }
+        assert cli.run(parse("like")) == 0
+        assert daemon.requests == [{"cmd": "feedback", "kind": "like"}]
+        assert "Liked abc" in capsys.readouterr().out
+
+    def test_dislike_with_video_id_and_off_hint(self, daemon, capsys):
+        daemon.data = {
+            "video_id": "v9",
+            "rating": "dislike",
+            "auto_next_v2_enabled": False,
+        }
+        assert cli.run(parse("dislike", "--video-id", "v9")) == 0
+        assert daemon.requests == [
+            {"cmd": "feedback", "kind": "dislike", "video_id": "v9"}
+        ]
+        out = capsys.readouterr().out
+        assert "Disliked v9" in out
+        assert "auto-next-v2 enable" in out
+
+    def test_rec_good_reports_recommendation_quality(self, daemon, capsys):
+        daemon.data = {
+            "video_id": "abc",
+            "rating": None,
+            "recommendation": "rec_good",
+            "auto_next_v2_enabled": True,
+        }
+        assert cli.run(parse("rec-good")) == 0
+        assert daemon.requests == [{"cmd": "feedback", "kind": "rec_good"}]
+        assert "Recommendation marked good" in capsys.readouterr().out
+
+    def test_settings_line_shows_auto_next_v2_only_when_on(self):
+        base = {
+            "volume": 80,
+            "muted": False,
+            "loop": False,
+            "auto_next": True,
+            "queue": [],
+        }
+        assert "auto-next-v2" not in cli._settings_line(base)
+        assert "auto-next on" in cli._settings_line(base)
+        v2_line = cli._settings_line({**base, "auto_next_v2": True})
+        assert "auto-next-v2 on" in v2_line
+        # v2 replaces classic in the human line: never both at once.
+        assert "auto-next on" not in v2_line
+        assert v2_line.count("auto-next") == 1
+        # ...even when the classic switch underneath is off (v2 alone
+        # still auto-advances, so the line must not claim auto-next off).
+        v2_only_line = cli._settings_line(
+            {**base, "auto_next": False, "auto_next_v2": True}
+        )
+        assert "auto-next-v2 on" in v2_only_line
+        assert "auto-next off" not in v2_only_line

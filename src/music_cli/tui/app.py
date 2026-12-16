@@ -31,6 +31,7 @@ from textual.worker import Worker, WorkerState
 from music_cli import ipc
 from music_cli.client import MusicClient
 from music_cli.storage.state import (
+    SETTING_AUTO_NEXT_V2,
     SETTING_THEME,
     PlayHistoryStore,
     SettingsStore,
@@ -166,6 +167,8 @@ class MainScreen(Screen[None]):
         "plus",
         "m",
         "ctrl+d",
+        "L",
+        "D",
         "left",
         "right",
         "q",
@@ -229,6 +232,10 @@ class MusicTUI(App[None]):
         Binding("m", "toggle_mute", "Mute"),
         Binding("s", "add_to_playlist", "Add to playlist"),
         Binding("ctrl+d", "download_track", "Download track"),
+        Binding("L", "like_track", "Like"),
+        Binding("D", "dislike_track", "Dislike"),
+        Binding("G", "recommend_good", "Rec good"),
+        Binding("B", "recommend_bad", "Rec bad"),
         Binding("q", "detach", "Quit"),
         Binding("ctrl+q", "quit", "Quit & stop", priority=True),
         Binding("escape", "focus_results", show=False),
@@ -275,10 +282,19 @@ class MusicTUI(App[None]):
         # where the matching "finished" never arrives).
         self._download_track_id: str | None = None
         self._auto_next = True
+        self._auto_next_v2 = False
+        self._auto_next_v2_ready = False
+        # Sticky for the session: once v2 has been enabled (from the CLI),
+        # the single Auto button/key belongs to v2 for the rest of the
+        # session — toggling v2 off shows a greyed "Auto-next v2" button
+        # rather than reverting the button to classic "Auto".
+        self._auto_v2_mode = False
+        self._rating: str | None = None
         self._loop_enabled = False
         self._volume = 80
         self._muted = False
-        self._queue_video_ids: tuple[str, ...] = ()
+        # (video_id, score) signature per queue entry (see the refresh gate).
+        self._queue_video_ids: tuple[tuple[object, object], ...] = ()
         self._history_track_id: str | None = None
         self._lyrics_video_id: str | None = None
         # History-aware directional focus: maps widget_id -> {direction: origin_id}.
@@ -778,10 +794,59 @@ class MusicTUI(App[None]):
             now_playing.set_volume(self._volume, self._muted)
         if "auto_next" in data:
             self._auto_next = bool(data["auto_next"])
-            now_playing.set_modes(self._auto_next, self._loop_enabled)
+            now_playing.set_modes(
+                self._auto_next,
+                self._loop_enabled,
+                auto_next_v2=self._auto_next_v2,
+                auto_v2_mode=self._auto_v2_mode,
+            )
         if "loop" in data:
             self._loop_enabled = bool(data["loop"])
-            now_playing.set_modes(self._auto_next, self._loop_enabled)
+            now_playing.set_modes(
+                self._auto_next,
+                self._loop_enabled,
+                auto_next_v2=self._auto_next_v2,
+                auto_v2_mode=self._auto_v2_mode,
+            )
+        if "rating" in data or "auto_next_v2_enabled" in data:
+            # feedback reply: {video_id, rating, recommendation?,
+            # auto_next_v2_enabled}
+            rating = data.get("rating")
+            self._rating = rating if isinstance(rating, str) else None
+            now_playing.set_rating(self._rating)
+            recommendation = data.get("recommendation")
+            if recommendation == "rec_good":
+                message = "Recommendation marked good"
+            elif recommendation == "rec_bad":
+                message = "Recommendation marked bad"
+            elif rating == "like":
+                message = "Liked"
+            elif rating == "dislike":
+                message = "Disliked"
+            else:
+                message = "Rating cleared"
+            if not data.get("auto_next_v2_enabled"):
+                message += " — auto-next-v2 is off, enable with `music-cli auto-next-v2 enable`"
+            self.set_status(message)
+        if "enabled" in data and "model_ready" in data:
+            # auto_next_v2_reload reply: {enabled, model_ready, indexed,
+            # auto_next?} — the daemon also reports the classic switch,
+            # which it turns off when v2 is enabled.
+            self._auto_next_v2 = bool(data["enabled"])
+            self._auto_next_v2_ready = bool(data["model_ready"])
+            if "auto_next" in data:
+                self._auto_next = bool(data["auto_next"])
+            if self._auto_next_v2:
+                self._auto_v2_mode = True
+            now_playing.set_modes(
+                self._auto_next,
+                self._loop_enabled,
+                auto_next_v2=self._auto_next_v2,
+                auto_v2_mode=self._auto_v2_mode,
+            )
+            self.set_status(
+                "Auto-next v2 on" if self._auto_next_v2 else "Auto-next v2 off"
+            )
 
     def _on_download_finished(self, worker: Worker[dict]) -> None:
         """A download request settled: refresh the list and clear progress."""
@@ -872,15 +937,40 @@ class MusicTUI(App[None]):
         self._muted = bool(status.get("muted", self._muted))
         now_playing.set_volume(self._volume, self._muted)
         self._auto_next = bool(status.get("auto_next", self._auto_next))
+        self._auto_next_v2 = bool(status.get("auto_next_v2", self._auto_next_v2))
+        self._auto_next_v2_ready = bool(
+            status.get("auto_next_v2_ready", self._auto_next_v2_ready)
+        )
+        if self._auto_next_v2:
+            self._auto_v2_mode = True
+        rating = status.get("rating", self._rating)
+        self._rating = rating if isinstance(rating, str) else None
+        now_playing.set_rating(self._rating)
+        track_score = track.get("auto_next_v2_score") if track else None
+        now_playing.set_score(
+            track_score
+            if isinstance(track_score, (int, float))
+            and not isinstance(track_score, bool)
+            else None
+        )
         self._loop_enabled = bool(status.get("loop", self._loop_enabled))
-        now_playing.set_modes(self._auto_next, self._loop_enabled)
+        now_playing.set_modes(
+            self._auto_next,
+            self._loop_enabled,
+            auto_next_v2=self._auto_next_v2,
+            auto_v2_mode=self._auto_v2_mode,
+        )
         self._refresh_queue_from_status(status.get("queue") or [])
 
     def _refresh_queue_from_status(self, queue: list[dict]) -> None:
-        ids = tuple(entry.get("video_id") for entry in queue)
-        if ids == self._queue_video_ids:
+        # Include scores in the signature: a re-rank that only changes
+        # scores (same order) must still repaint the panel.
+        signature = tuple(
+            (entry.get("video_id"), entry.get("score")) for entry in queue
+        )
+        if signature == self._queue_video_ids:
             return
-        self._queue_video_ids = ids
+        self._queue_video_ids = signature
         tracks = [self._queue_track(entry) for entry in queue]
         self.query_one(QueueList).set_tracks(tracks)
         self.query_one("#queue-count", Label).update(
@@ -889,11 +979,15 @@ class MusicTUI(App[None]):
 
     @staticmethod
     def _queue_track(entry: dict) -> PlaylistTrack:
+        score = entry.get("score")
         return PlaylistTrack(
             video_id=entry.get("video_id", ""),
             title=entry.get("title", "Unknown track"),
             artists=list(entry.get("artists") or []),
             duration=format_duration(entry.get("duration")),
+            score=score
+            if isinstance(score, (int, float)) and not isinstance(score, bool)
+            else None,
         )
 
     @on(ResultsTable.RowSelected)
@@ -1291,7 +1385,51 @@ class MusicTUI(App[None]):
         )
 
     def action_toggle_auto_next(self) -> None:
-        self.state_worker({"cmd": "auto_next", "state": "toggle"})
+        """Toggle the one Auto control (``a``), whichever mode is active.
+
+        Auto-next-v2 replaces classic auto-next and the two modes are never
+        both in play, so there is a single Auto button/key. The button's
+        mode is sticky for the session (see ``_auto_v2_mode``): once v2 has
+        been enabled — from the CLI (``music-cli auto-next-v2 enable``) —
+        ``a`` toggles v2 on/off and the button stays "Auto-next v2" even
+        while off. A downloaded v2 model also claims the control on a cold
+        start (v2 enabled in an earlier session, then turned off), so
+        there is always a TUI way back to v2; only before v2 has ever been
+        set up does ``a`` toggle the classic switch.
+        """
+        from music_cli.auto_next_v2.model import model_is_downloaded
+
+        model_downloaded = model_is_downloaded()
+        if self._auto_v2_mode or model_downloaded:
+            if (
+                self._auto_v2_mode
+                and not self._auto_next_v2
+                and not self._auto_next_v2_ready
+                and not model_downloaded
+            ):
+                self.set_status(
+                    "Auto-next v2 model not downloaded — run `music-cli auto-next-v2 enable`"
+                )
+                return
+            self._auto_v2_mode = True
+            self._settings_store.set(SETTING_AUTO_NEXT_V2, not self._auto_next_v2)
+            self.state_worker({"cmd": "auto_next_v2_reload"})
+        else:
+            self.state_worker({"cmd": "auto_next", "state": "toggle"})
+
+    def action_like_track(self) -> None:
+        self.state_worker({"cmd": "feedback", "kind": "like"})
+
+    def action_dislike_track(self) -> None:
+        self.state_worker({"cmd": "feedback", "kind": "dislike"})
+
+    def action_recommend_good(self) -> None:
+        """Mark the current auto-next-v2 pick as a good recommendation."""
+        self.state_worker({"cmd": "feedback", "kind": "rec_good"})
+
+    def action_recommend_bad(self) -> None:
+        """Mark the current auto-next-v2 pick as a bad recommendation."""
+        self.state_worker({"cmd": "feedback", "kind": "rec_bad"})
 
     def action_toggle_loop(self) -> None:
         self.state_worker({"cmd": "loop", "state": "toggle"})

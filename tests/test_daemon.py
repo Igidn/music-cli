@@ -52,6 +52,8 @@ class FakeSession:
         self.muted = False
         self.loop = False
         self.auto_next = True
+        self.auto_next_v2 = True
+        self._ratings = {}
         self._status = {
             "state": "playing",
             "track": {"video_id": "abc", "title": "Some Song"},
@@ -144,6 +146,39 @@ class FakeSession:
         self._record("set_auto_next", state)
         self.auto_next = self._apply(self.auto_next, state)
         return self.auto_next
+
+    def set_feedback(self, video_id, kind):
+        self._record("set_feedback", video_id, kind)
+        target = video_id or "abc"
+        if kind in ("rec_good", "rec_bad"):
+            return {
+                "video_id": target,
+                "rating": self._ratings.get(target),
+                "recommendation": kind,
+                "auto_next_v2_enabled": self.auto_next_v2,
+            }
+        current = self._ratings.get(target)
+        rating = None if (kind == "clear" or kind == current) else kind
+        if rating is None:
+            self._ratings.pop(target, None)
+        else:
+            self._ratings[target] = rating
+        return {
+            "video_id": target,
+            "rating": rating,
+            "auto_next_v2_enabled": self.auto_next_v2,
+        }
+
+    def reload_auto_next_v2(self):
+        self._record("reload_auto_next_v2")
+        if self.auto_next_v2:
+            self.auto_next = False
+        return {
+            "enabled": self.auto_next_v2,
+            "model_ready": True,
+            "indexed": 3,
+            "auto_next": self.auto_next,
+        }
 
     def status(self):
         return self._status
@@ -259,6 +294,65 @@ def test_play_queue_index_with_another_target_fails(session):
     )
     assert response["ok"] is False
     assert session.calls == []
+
+
+def test_feedback_defaults_to_current_track(session):
+    response = handle_request(session, {"cmd": "feedback", "kind": "like"})
+    assert response["ok"] is True
+    assert response["data"] == {
+        "video_id": "abc",
+        "rating": "like",
+        "auto_next_v2_enabled": True,
+    }
+    assert session.calls == [("set_feedback", ("", "like"), {})]
+
+
+def test_feedback_explicit_video_and_toggle_off(session):
+    handle_request(session, {"cmd": "feedback", "kind": "dislike", "video_id": "v9"})
+    response = handle_request(
+        session, {"cmd": "feedback", "kind": "dislike", "video_id": "v9"}
+    )
+    # Pressing the same rating again clears it.
+    assert response["data"]["rating"] is None
+    assert session.calls == [
+        ("set_feedback", ("v9", "dislike"), {}),
+        ("set_feedback", ("v9", "dislike"), {}),
+    ]
+
+
+def test_feedback_unknown_kind_rejected(session):
+    response = handle_request(session, {"cmd": "feedback", "kind": "meh"})
+    assert response["ok"] is False
+    assert "unknown feedback kind" in response["error"]
+    assert session.calls == []
+
+
+def test_recommendation_feedback_dispatch(session):
+    response = handle_request(session, {"cmd": "feedback", "kind": "rec_good"})
+    assert response["ok"] is True
+    assert response["data"]["recommendation"] == "rec_good"
+    assert response["data"]["rating"] is None
+    assert session.calls == [("set_feedback", ("", "rec_good"), {})]
+
+
+def test_auto_next_v2_reload_dispatch(session):
+    response = handle_request(session, {"cmd": "auto_next_v2_reload"})
+    assert response == {
+        "ok": True,
+        "data": {
+            "enabled": True,
+            "model_ready": True,
+            "indexed": 3,
+            "auto_next": False,
+        },
+    }
+    assert session.names() == ["reload_auto_next_v2"]
+
+
+def test_feedback_and_auto_next_v2_reload_do_not_supersede(session):
+    # Rating must not cancel an in-flight play/next.
+    assert not _starts_or_replaces_playback("feedback", {"kind": "like"})
+    assert not _starts_or_replaces_playback("auto_next_v2_reload", {})
 
 
 def test_queue_add_dispatch(session):

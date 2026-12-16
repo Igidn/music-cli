@@ -50,6 +50,8 @@ COMMANDS = (
     "quit",
     "playlist_track_removed",
     "rpc_reload",
+    "feedback",
+    "auto_next_v2_reload",
 )
 
 

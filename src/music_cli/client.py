@@ -5,12 +5,13 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from .core.errors import PlayerError
 from .player import create_player
-from .storage.cache import AudioCache, DownloadResult, TrackMeta
+from .storage.cache import AudioCache, CachedTrack, DownloadResult, TrackMeta
 from .storage.state import DownloadsStore
 from .yt.cookies import Cookies
 from .yt.extract import PlaylistTrack, StreamExtractor, StreamInfo, WatchPlaylist
@@ -56,6 +57,9 @@ class MusicClient:
         self._playlist_id: str | None = None
         self._in_flight: set[str] = set()
         self._play_lock = threading.Lock()
+        self._metadata_heal_lock = threading.Lock()
+        self._metadata_heals_in_flight: set[str] = set()
+        self._metadata_heal_failed: set[str] = set()
         # Live download-progress hook, consulted per download. The daemon sets it
         # only after the client is built, so the player reads it via a getter.
         self._download_progress: Callable[[dict[str, Any]], None] | None = None
@@ -141,19 +145,150 @@ class MusicClient:
         finally:
             self._in_flight.discard(video_id)
 
+    def _metadata_heal_state(
+        self,
+    ) -> tuple[threading.Lock, set[str], set[str]]:
+        """Lazily-created heal state: (lock, in-flight ids, failed ids).
+
+        Tests build the client via ``__new__`` without ``__init__``, so the
+        state is created on first use (and eagerly in ``__init__``).
+        ``setdefault`` gives every caller the same objects even if two
+        threads race to create them.
+        """
+        lock = self.__dict__.setdefault("_metadata_heal_lock", threading.Lock())
+        in_flight = self.__dict__.setdefault("_metadata_heals_in_flight", set())
+        failed = self.__dict__.setdefault("_metadata_heal_failed", set())
+        return lock, in_flight, failed
+
+    def _schedule_metadata_heal(self, cached: CachedTrack) -> None:
+        """Kick off a best-effort background heal for placeholder metadata.
+
+        A cache hit must never block on the network, so resolution happens
+        in a daemon thread. Only one heal per video is in flight at a time,
+        and a video whose heal already failed is not retried on every play.
+        """
+        lock, in_flight, failed = self._metadata_heal_state()
+        with lock:
+            if cached.video_id in in_flight or cached.video_id in failed:
+                return
+            in_flight.add(cached.video_id)
+        thread = threading.Thread(
+            target=self._heal_cached_metadata,
+            args=(cached,),
+            name="metadata-heal",
+            daemon=True,
+        )
+        try:
+            thread.start()
+        except Exception:  # noqa: BLE001 — enrichment is best-effort
+            with lock:
+                in_flight.discard(cached.video_id)
+                failed.add(cached.video_id)
+
+    def _heal_cached_metadata(self, cached: CachedTrack) -> None:
+        """Resolve real metadata for a placeholder entry and cache it.
+
+        Runs in the ``metadata-heal`` daemon thread. Never raises: any
+        failure (exception, or a still-placeholder title) is remembered so
+        later plays do not retry the network every time.
+        """
+        lock, in_flight, failed = self._metadata_heal_state()
+        video_id = cached.video_id
+        try:
+            resolved = self.extractor.resolve(video_id)
+            resolved_title = getattr(resolved, "title", None)
+            if not resolved_title or resolved_title == video_id:
+                with lock:
+                    failed.add(video_id)
+                return
+            resolved_artists = tuple(getattr(resolved, "artists", ()) or ())
+            resolved_duration = getattr(resolved, "duration", None)
+            if resolved_duration is None:
+                resolved_duration = cached.duration
+            update = getattr(getattr(self, "cache", None), "update_meta", None)
+            if callable(update):
+                update(
+                    video_id,
+                    title=resolved_title,
+                    artists=resolved_artists,
+                    duration=resolved_duration,
+                )
+            self._refresh_current_metadata(
+                video_id,
+                title=resolved_title,
+                artists=resolved_artists,
+                duration=resolved_duration,
+            )
+        except Exception:  # noqa: BLE001 — enrichment is best-effort
+            with lock:
+                failed.add(video_id)
+        finally:
+            with lock:
+                in_flight.discard(video_id)
+
+    def _refresh_current_metadata(
+        self,
+        video_id: str,
+        *,
+        title: str,
+        artists: tuple[str, ...],
+        duration: float | None,
+    ) -> None:
+        """Apply healed metadata to the active stream when it is the placeholder.
+
+        ``_cached_stream`` returns the placeholder ``StreamInfo`` immediately
+        so playback never waits on the network, while the heal runs on a
+        daemon thread. Once the real metadata arrives, ``status`` must stop
+        showing the video id for the track that is already playing. Only the
+        exact placeholder stream is replaced, so a heal that finishes after
+        playback moved on cannot clobber the new current track.
+        """
+        current = getattr(self, "current", None)
+        if current is None or current.video_id != video_id:
+            return
+        if current.title and current.title != video_id:
+            return
+        if duration is None:
+            duration = current.duration
+        replacement = replace(
+            current,
+            title=title,
+            artists=list(artists),
+            duration=duration,
+        )
+        if getattr(self, "current", None) is current:
+            self.current = replacement
+
+    def _cached_stream(self, cached: CachedTrack) -> StreamInfo:
+        """StreamInfo for a cache hit, healing placeholder metadata in background.
+
+        Entries adopted from orphan files carry ``title=video_id`` with no
+        artists/duration; playing those verbatim would display the video
+        id as the track name in status/history. Playback must never block
+        on that, though: return the cached placeholder immediately and
+        heal the real metadata best-effort in a daemon thread, which writes
+        it back to the cache index for later plays.
+        """
+        title = cached.title
+        artists = list(cached.artists)
+        duration = cached.duration
+        if not title or title == cached.video_id:
+            self._schedule_metadata_heal(cached)
+        return StreamInfo(
+            video_id=cached.video_id,
+            title=title,
+            stream_url="",
+            artists=artists,
+            duration=duration,
+            ext=cached.ext,
+        )
+
     def _play_attempts(self, video_id: str) -> None:
         last_error: PlayerError | None = None
         if self.cache is not None:
             cached = self.cache.lookup(video_id)
             if cached is not None:
-                stream = StreamInfo(
-                    video_id=cached.video_id,
-                    title=cached.title,
-                    stream_url="",
-                    artists=list(cached.artists),
-                    duration=cached.duration,
-                    ext=cached.ext,
-                )
+                stream = self._cached_stream(cached)
                 self.player.play(stream)
                 if self._playback_started():
                     self.current = stream
@@ -258,14 +393,7 @@ class MusicClient:
         if client_name is None and self.cache is not None:
             cached = self.cache.lookup(video_id)
             if cached is not None:
-                return StreamInfo(
-                    video_id=cached.video_id,
-                    title=cached.title,
-                    stream_url="",
-                    artists=list(cached.artists),
-                    duration=cached.duration,
-                    ext=cached.ext,
-                )
+                return self._cached_stream(cached)
         extractor = (
             self.extractor
             if client_name is None
@@ -458,7 +586,9 @@ class MusicClient:
         """
         if self._playlist_id != playlist_id:
             return None
-        self._playlist = [track for track in self._playlist if track.video_id != video_id]
+        self._playlist = [
+            track for track in self._playlist if track.video_id != video_id
+        ]
         kept = [track for track in self.queue if track.video_id != video_id]
         removed = len(self.queue) - len(kept)
         self.queue = kept

@@ -1,6 +1,6 @@
 [project]
 name = "music-cli"
-version = "0.6.0"
+version = "0.7.0"
 description = "Ad-free YouTube Music player for the terminal"
 readme = "README.md"
 authors = [
@@ -17,6 +17,13 @@ dependencies = [
     "textual>=8.2.8",
     "yt-dlp>=2026.7.4",
     "ytmusicapi>=1.12.2",
+]
+
+[project.optional-dependencies]
+auto-next-v2 = [
+    "torch",
+    "transformers",
+    "huggingface-hub",
 ]
 
 [project.scripts]

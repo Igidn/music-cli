@@ -45,8 +45,10 @@ class NowPlaying(Widget):
                     id="np-subtitle",
                 )
             yield Static("♪ ♪ ♪", id="np-lyric")
+            yield Static("", id="np-rating", classes="hidden")
             yield Static("Loop", id="np-loop", classes="off")
             yield Static("Auto", id="np-auto", classes="off")
+            yield Static("", id="np-score", classes="hidden")
             yield Static("", id="np-volume")
             yield Static("--:-- / --:--", id="np-time")
         yield Waveform(id="np-waveform")
@@ -81,6 +83,8 @@ class NowPlaying(Widget):
         if (title, subtitle) != self._track_key:
             self._track_key = (title, subtitle)
             self._waveform_started = False
+            self.set_rating(None)
+            self.set_score(None)
             self._lyrics = []
             self._lyric_index = 0
             self.query_one("#np-lyric", Static).update("♪ ♪ ♪")
@@ -107,6 +111,8 @@ class NowPlaying(Widget):
         self.query_one("#np-progress", ProgressBar).update(progress=0, total=0)
         self.query_one("#np-time", Static).update("--:-- / --:--")
         self.query_one("#np-lyric", Static).update("♪ ♪ ♪")
+        self.set_rating(None)
+        self.set_score(None)
         self.query_one(Waveform).set_active(False)
         self._render_icon()
 
@@ -148,11 +154,55 @@ class NowPlaying(Widget):
             text += " · muted"
         self.query_one("#np-volume", Static).update(text)
 
-    def set_modes(self, auto_next: bool, loop: bool) -> None:
+    def set_modes(
+        self,
+        auto_next: bool,
+        loop: bool,
+        auto_next_v2: bool = False,
+        auto_v2_mode: bool = False,
+    ) -> None:
         self.query_one("#np-loop", Static).set_classes(("on",) if loop else ("off",))
-        self.query_one("#np-auto", Static).set_classes(
-            ("on",) if auto_next else ("off",)
-        )
+        # One Auto button for both modes: auto-next-v2 replaces classic
+        # auto-next. While v2 mode is active (sticky for the TUI session
+        # once v2 has been enabled) the badge reads "Auto-next v2" and
+        # reflects the v2 switch — including greyed off when v2 is toggled
+        # off, never reverting to the classic "Auto" badge. Otherwise it
+        # is the classic Auto badge reflecting the classic switch.
+        auto = self.query_one("#np-auto", Static)
+        if auto_v2_mode:
+            auto.update("Auto-next v2")
+            auto.set_classes(("on",) if auto_next_v2 else ("off",))
+        else:
+            auto.update("Auto")
+            auto.set_classes(("on",) if auto_next else ("off",))
+
+    def set_rating(self, rating: str | None) -> None:
+        """Show ♥ Liked / ✕ Disliked for the current track; hidden if unrated."""
+        widget = self.query_one("#np-rating", Static)
+        if rating == "like":
+            widget.update("♥ Liked")
+            widget.set_classes(("liked",))
+        elif rating == "dislike":
+            widget.update("✕ Disliked")
+            widget.set_classes(("disliked",))
+        else:
+            widget.update("")
+            widget.set_classes(("hidden",))
+
+    def set_score(self, score: float | None) -> None:
+        """Show the auto-next-v2 preference score, e.g. ``0.83``.
+
+        Permanent debug HUD: hidden only when there is no score (v2 off,
+        unembedded track, or no feedback yet). The bare number keeps it
+        from doubling the "v2" already shown by the Auto-next v2 badge.
+        """
+        widget = self.query_one("#np-score", Static)
+        if isinstance(score, (int, float)) and not isinstance(score, bool):
+            widget.update(f"{score:.2f}")
+            widget.set_classes(("on",))
+        else:
+            widget.update("")
+            widget.set_classes(("hidden",))
 
     def _render_icon(self) -> None:
         icon = self.query_one("#np-icon", Static)

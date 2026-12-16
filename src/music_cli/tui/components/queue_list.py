@@ -112,6 +112,9 @@ class QueueList(ListView):
             subtitle = f"{subtitle} · {track.duration}" if subtitle else track.duration
         if not subtitle:
             subtitle = "Unknown artist"
+        score = getattr(track, "score", None)
+        if isinstance(score, (int, float)) and not isinstance(score, bool):
+            subtitle = f"{subtitle} · v2 {score:.2f}"
         return ListItem(
             Label(track.title, classes="queue-title"),
             Label(subtitle, classes="queue-subtitle"),

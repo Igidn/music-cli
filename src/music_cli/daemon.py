@@ -135,6 +135,10 @@ def _dispatch(session: PlaybackSession, request: dict, rpc: Any = None) -> dict:
         if rpc is None:
             return {"ok": False, "error": "Discord RPC is not available"}
         return {"ok": True, "data": rpc.reload()}
+    elif cmd == "feedback":
+        return _feedback(session, request)
+    elif cmd == "auto_next_v2_reload":
+        return {"ok": True, "data": session.reload_auto_next_v2()}
     elif cmd == "quit":
         return {"ok": True, "data": None}
     elif cmd != "status":
@@ -244,6 +248,22 @@ def _apply_media_commands(
             eof.clear()
         _dispatch_media_command(session, command)
     return play_generation, bool(commands)
+
+
+def _feedback(session: PlaybackSession, request: dict) -> dict:
+    """Record a like/dislike/clear or a rec_good/rec_bad mark; defaults to the
+    playing track server-side.
+
+    Deliberately not a superseding command: rating must never cancel an
+    in-flight play/next.
+    """
+    kind = request.get("kind")
+    if kind not in ("like", "dislike", "clear", "rec_good", "rec_bad"):
+        return {"ok": False, "error": f"unknown feedback kind: {kind!r}"}
+    return {
+        "ok": True,
+        "data": session.set_feedback(request.get("video_id", ""), kind),
+    }
 
 
 def _seek(session: PlaybackSession, request: dict) -> dict:
@@ -903,6 +923,9 @@ def _status_signature(status: dict) -> tuple:
         status["muted"],
         status["loop"],
         status["auto_next"],
+        status.get("auto_next_v2"),
+        status.get("auto_next_v2_ready"),
+        status.get("rating"),
     )
 
 

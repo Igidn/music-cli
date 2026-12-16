@@ -52,6 +52,29 @@ class TestAudioCache:
         assert track.size == len(b"audio-bytes")
         assert cache.path_for("abc") == cache.directory / "tracks" / "abc.m4a"
 
+    def test_update_meta_refreshes_placeholder_entry(self, cache):
+        seed(cache, title="abc")  # placeholder rows carry title == video_id
+        assert (
+            cache.update_meta(
+                "abc",
+                title="Real Title",
+                artists=("Real Artist",),
+                duration=200.0,
+            )
+            is True
+        )
+        track = cache.lookup("abc")
+        assert (track.title, track.artists, track.duration) == (
+            "Real Title",
+            ("Real Artist",),
+            200.0,
+        )
+        reopened = AudioCache(directory=cache.directory)
+        assert reopened.lookup("abc").title == "Real Title"
+
+    def test_update_meta_unknown_returns_false(self, cache):
+        assert cache.update_meta("nope", title="X") is False
+
     def test_lookup_unknown_returns_none(self, cache):
         assert cache.lookup("nope") is None
         assert cache.path_for("nope") is None

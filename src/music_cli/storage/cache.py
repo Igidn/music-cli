@@ -142,6 +142,21 @@ class AudioCache:
                 pinned=bool(entry.get("pinned")),
             )
 
+    def iter_cached(self) -> list[tuple[str, Path]]:
+        """All cached ``(video_id, path)`` pairs whose file is present.
+
+        A snapshot taken under the lock (entries whose file vanished are
+        skipped), for consumers like the auto-next-v2 backfill that walk the
+        whole cache without needing metadata or last-use bumps.
+        """
+        with self._lock:
+            pairs = []
+            for video_id, entry in self._entries.items():
+                path = self._tracks_dir / f"{video_id}.{entry['ext']}"
+                if path.is_file():
+                    pairs.append((video_id, path))
+            return pairs
+
     def path_for(self, video_id: str) -> Path | None:
         """The cached audio file for ``video_id``, or None when not cached.
 
@@ -263,6 +278,35 @@ class AudioCache:
                         pass
                 self._dirty = True
             self._persist()
+
+    def update_meta(
+        self,
+        video_id: str,
+        *,
+        title: str,
+        artists: tuple[str, ...] = (),
+        duration: float | None = None,
+    ) -> bool:
+        """Refresh an entry's metadata in place (heals placeholder rows).
+
+        Entries adopted from orphan files carry ``title=video_id`` with no
+        artists/duration; once real metadata is known it is written back
+        here so later hits stop reporting the id as the track name.
+        Returns False when the entry (or its file) is absent.
+        """
+        with self._lock:
+            entry = self._entries.get(video_id)
+            if entry is None:
+                return False
+            path = self._tracks_dir / f"{video_id}.{entry['ext']}"
+            if not path.is_file():
+                return False
+            entry["title"] = title
+            entry["artists"] = list(artists)
+            entry["duration"] = duration
+            self._dirty = True
+            self._persist()
+            return True
 
     def pin(self, video_id: str) -> None:
         """Exempt ``video_id`` from cache eviction (offline downloads).

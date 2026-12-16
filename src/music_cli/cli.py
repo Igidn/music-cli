@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 from typing import Any
 
@@ -22,6 +23,7 @@ from music_cli import build_client
 from . import ipc
 from .core.errors import PlayerError
 from .storage.state import (
+    SETTING_AUTO_NEXT_V2,
     SETTING_DISCORD_RPC,
     SETTING_DISCORD_RPC_APP_ID,
     PlayHistoryStore,
@@ -105,7 +107,9 @@ def register_subcommands(subparsers: argparse._SubParsersAction) -> None:
         state_parser.add_argument("state", choices=STATES, nargs="?", default="toggle")
 
     _add_json(subparsers.add_parser("status", help="show what is playing"))
-    queue = subparsers.add_parser("queue", help="show the up-next queue, add to it, or clear it")
+    queue = subparsers.add_parser(
+        "queue", help="show the up-next queue, add to it, or clear it"
+    )
     _add_json(queue)
     queue_commands = queue.add_subparsers(dest="queue_command")
     queue_add = queue_commands.add_parser("add", help="queue a track to play next")
@@ -116,9 +120,7 @@ def register_subcommands(subparsers: argparse._SubParsersAction) -> None:
         "--video-id", metavar="ID", help="video id of the track to queue"
     )
     _add_json(queue_add)
-    queue_clear = queue_commands.add_parser(
-        "clear", help="clear the up-next queue"
-    )
+    queue_clear = queue_commands.add_parser("clear", help="clear the up-next queue")
     _add_json(queue_clear)
 
     search = subparsers.add_parser("search", help="search YouTube Music")
@@ -203,6 +205,51 @@ def register_subcommands(subparsers: argparse._SubParsersAction) -> None:
         help="the numeric Client ID from discord.com/developers/applications",
     )
     rpc_commands.add_parser("toggle", help="turn Discord Rich Presence on or off")
+
+    auto_next_v2 = subparsers.add_parser(
+        "auto-next-v2", help="control auto-next-v2 (embedding-based auto-next)"
+    )
+    auto_next_v2_commands = auto_next_v2.add_subparsers(
+        dest="auto_next_v2_command", required=True
+    )
+    auto_next_v2_enable = auto_next_v2_commands.add_parser(
+        "enable", help="download the model and turn auto-next-v2 on"
+    )
+    auto_next_v2_enable.add_argument(
+        "--yes",
+        action="store_true",
+        help="skip the compute-warning confirmation prompt",
+    )
+    auto_next_v2_disable = auto_next_v2_commands.add_parser(
+        "disable", help="turn auto-next-v2 off (keeps model and data)"
+    )
+    auto_next_v2_disable.add_argument(
+        "--purge",
+        action="store_true",
+        help="also delete the downloaded model, embeddings and feedback",
+    )
+    auto_next_v2_disable.add_argument(
+        "--yes",
+        action="store_true",
+        help="skip the purge confirmation prompt",
+    )
+    _add_json(
+        auto_next_v2_commands.add_parser("status", help="show auto-next-v2 state")
+    )
+
+    for name, help_text in (
+        ("like", "like the current track (or --video-id)"),
+        ("dislike", "dislike the current track (or --video-id)"),
+        ("rec-good", "mark the current recommendation as good (or --video-id)"),
+        ("rec-bad", "mark the current recommendation as bad (or --video-id)"),
+    ):
+        feedback_parser = subparsers.add_parser(name, help=help_text)
+        feedback_parser.add_argument(
+            "--video-id",
+            metavar="ID",
+            default=None,
+            help="track to rate (default: currently playing track)",
+        )
 
 
 def run(args: argparse.Namespace) -> int:
@@ -294,13 +341,21 @@ def _track_line(data: dict[str, Any]) -> Text | str:
 def _settings_line(data: dict[str, Any]) -> str:
     queue = data.get("queue")
     queued = len(queue) if isinstance(queue, list) else queue or 0
-    return (
+    # Auto-next-v2 replaces classic auto-next in the human status line:
+    # showing both ("auto-next on · auto-next-v2 on") is confusing and takes
+    # space. The classic segment is only shown when v2 is off; the JSON
+    # status still carries both fields untouched.
+    if data.get("auto_next_v2"):
+        auto_next_segment = "auto-next-v2 on"
+    else:
+        auto_next_segment = f"auto-next {_onoff(data.get('auto_next'))}"
+    line = (
         f"volume {data.get('volume', '?')}"
         f" · muted {_onoff(data.get('muted'))}"
         f" · loop {_onoff(data.get('loop'))}"
-        f" · auto-next {_onoff(data.get('auto_next'))}"
-        f" · {queued} queued"
+        f" · {auto_next_segment}"
     )
+    return f"{line} · {queued} queued"
 
 
 def _cmd_play(args: argparse.Namespace) -> int:
@@ -473,6 +528,9 @@ def _cmd_queue(args: argparse.Namespace) -> int:
         artists = ", ".join(track.get("artists") or [])
         duration = format_duration(track.get("duration")) or "--:--"
         line.append(f" — {artists} ({duration})", style="dim")
+        score = track.get("score")
+        if isinstance(score, (int, float)) and not isinstance(score, bool):
+            line.append(f"  v2 {score:.2f}", style="dim")
         _console.print(line)
     return 0
 
@@ -515,7 +573,9 @@ def _cmd_queue_clear(args: argparse.Namespace) -> int:
     if args.json:
         _print_json({"cleared": cleared})
         return 0
-    _console.print(f"Queue cleared — {cleared} track{'s' if cleared != 1 else ''} dropped")
+    _console.print(
+        f"Queue cleared — {cleared} track{'s' if cleared != 1 else ''} dropped"
+    )
     _console.print("Auto-next off — nothing plays after this track", style="dim")
     return 0
 
@@ -1032,6 +1092,211 @@ def _print_rpc_state(data: dict[str, Any], *, prefix: str = "") -> int:
     return 0
 
 
+AUTO_NEXT_V2_INSTALL_HINT = "install the optional ML dependencies first: uv tool install 'music-cli[auto-next-v2]'"
+
+
+def _confirm(prompt: str) -> bool:
+    """Ask a y/N question (default no); EOF counts as no."""
+    try:
+        answer = input(prompt)
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def _reload_auto_next_v2() -> dict[str, Any] | None:
+    """Ask a running daemon to (un)load its auto-next-v2 engine from settings.
+
+    Returns its ``{enabled, model_ready, indexed}`` dict, or ``None`` when
+    no daemon is running (the saved setting still applies on next start).
+    """
+    try:
+        response = ipc.send_request({"cmd": "auto_next_v2_reload"}, timeout=10.0)
+    except PlayerError:
+        return None
+    if not response.get("ok"):
+        _errors.print(
+            f"music-cli: {response.get('error', 'unknown error')}", style="bold red"
+        )
+        return None
+    data = response.get("data")
+    return data if isinstance(data, dict) else None
+
+
+def _cmd_auto_next_v2(args: argparse.Namespace) -> int:
+    if args.auto_next_v2_command == "enable":
+        return _auto_next_v2_enable(args)
+    if args.auto_next_v2_command == "disable":
+        return _auto_next_v2_disable(args)
+    return _auto_next_v2_status(args)
+
+
+def _auto_next_v2_enable(args: argparse.Namespace) -> int:
+    """Warn + confirm, download the model, flip the setting, reload the daemon.
+
+    Order matters (spec decision 1): the optional deps are checked and the
+    compute warning confirmed *before* anything is downloaded or flipped,
+    and the setting only flips after a successful download. Indexing of
+    cached tracks then happens in the daemon's background backfill worker,
+    never synchronously here.
+    """
+    from .auto_next_v2 import model as auto_next_v2_model
+
+    missing = auto_next_v2_model.missing_auto_next_v2_dependencies()
+    if missing:
+        _errors.print(
+            f"music-cli: auto-next-v2 needs missing dependencies "
+            f"({', '.join(missing)}) — {escape(AUTO_NEXT_V2_INSTALL_HINT)}",
+            style="bold red",
+        )
+        return 1
+    if not args.yes:
+        _console.print(
+            "Auto-next v2 downloads an embedding model (~600 MB from Hugging "
+            "Face) plus several GB of optional ML dependencies (the "
+            "auto-next-v2 extra). While it is enabled, it also downloads "
+            "upcoming YouTube queue tracks into the local audio cache and "
+            "embeds them in the background — network, disk, CPU (or GPU) "
+            "time, RAM held by the loaded model, heat and battery drain — "
+            "for the initial cached-track indexing and for every newly "
+            "played track. Embeddings and feedback stay on this machine.",
+            style="yellow",
+        )
+        if not _confirm("Enable auto-next-v2? [y/N] "):
+            _console.print("Aborted — nothing downloaded, auto-next-v2 still off")
+            return 1
+    try:
+        auto_next_v2_model.ensure_model_downloaded()
+    except Exception as error:  # noqa: BLE001 — report any download failure
+        _errors.print(f"music-cli: model download failed: {error}", style="bold red")
+        return 1
+    store = SettingsStore()
+    try:
+        store.set(SETTING_AUTO_NEXT_V2, True)
+    finally:
+        store.close()
+    data = _reload_auto_next_v2()
+    if data is None:
+        _console.print(
+            "Auto-next v2 on — it will apply when the player next starts; "
+            "cached tracks will be indexed in the background"
+        )
+    else:
+        _console.print(
+            "Auto-next v2 on — cached tracks are being indexed in the background"
+        )
+    return 0
+
+
+def _auto_next_v2_disable(args: argparse.Namespace) -> int:
+    """Turn auto-next-v2 off immediately; ``--purge`` also deletes its data."""
+    if args.purge and not args.yes:
+        _console.print(
+            "This deletes the downloaded auto-next-v2 model (~600 MB), all "
+            "track embeddings and all like/dislike feedback."
+        )
+        if not _confirm("Delete auto-next-v2 model and data? [y/N] "):
+            _console.print("Aborted — auto-next-v2 unchanged")
+            return 1
+    store = SettingsStore()
+    try:
+        store.set(SETTING_AUTO_NEXT_V2, False)
+    finally:
+        store.close()
+    _reload_auto_next_v2()
+    if args.purge:
+        from .auto_next_v2.model import model_dir
+        from .auto_next_v2.store import AutoNextV2Store
+
+        shutil.rmtree(model_dir(), ignore_errors=True)
+        auto_next_v2_store = AutoNextV2Store()
+        try:
+            auto_next_v2_store.purge()
+        finally:
+            auto_next_v2_store.close()
+        _console.print("Auto-next v2 off — model, embeddings and feedback deleted")
+    else:
+        _console.print(
+            "Auto-next v2 off — model and data kept "
+            "(re-enable with 'music-cli auto-next-v2 enable')"
+        )
+    return 0
+
+
+def _auto_next_v2_status(args: argparse.Namespace) -> int:
+    from .auto_next_v2.model import MODEL_KEY, model_is_downloaded
+    from .auto_next_v2.store import AutoNextV2Store
+
+    settings = SettingsStore()
+    try:
+        enabled = settings.get_bool(SETTING_AUTO_NEXT_V2, False)
+    finally:
+        settings.close()
+    store = AutoNextV2Store()
+    try:
+        indexed = store.embedding_count(MODEL_KEY)
+        counts = store.rating_counts()
+    finally:
+        store.close()
+    downloaded = model_is_downloaded()
+    data = {
+        "enabled": enabled,
+        "auto_next_v2": enabled,
+        "model_ready": downloaded,
+        "model_downloaded": downloaded,
+        "indexed": indexed,
+        "indexed_tracks": indexed,
+        "likes": counts.get("like", 0),
+        "dislikes": counts.get("dislike", 0),
+    }
+    if args.json:
+        _print_json(data)
+        return 0
+    _console.print(f"Auto-next v2 {'on' if enabled else 'off'}")
+    _console.print(
+        f"Model {'downloaded' if downloaded else 'not downloaded'} "
+        f"({data['indexed_tracks']} indexed track(s))"
+    )
+    _console.print(f"Likes {data['likes']} · Dislikes {data['dislikes']}")
+    return 0
+
+
+def _cmd_feedback(args: argparse.Namespace) -> int:
+    """like/dislike/rec-good/rec-bad: mark the current track via the daemon."""
+    kind = {
+        "like": "like",
+        "dislike": "dislike",
+        "rec-good": "rec_good",
+        "rec-bad": "rec_bad",
+    }[args.command]
+    _ensure_daemon(args)
+    request: dict[str, Any] = {"cmd": "feedback", "kind": kind}
+    if args.video_id:
+        request["video_id"] = args.video_id
+    data = _send(args, request)
+    if data is None:
+        return 1
+    rating = data.get("rating")
+    recommendation = data.get("recommendation")
+    if recommendation == "rec_good":
+        label = "Recommendation marked good"
+    elif recommendation == "rec_bad":
+        label = "Recommendation marked bad"
+    elif rating == "like":
+        label = "Liked"
+    elif rating == "dislike":
+        label = "Disliked"
+    else:
+        label = "Rating cleared"
+    _console.print(f"{label} {data.get('video_id') or ''}".strip())
+    if not data.get("auto_next_v2_enabled"):
+        _console.print(
+            "Auto-next v2 is off — enable it with 'music-cli auto-next-v2 enable'",
+            style="dim",
+        )
+    return 0
+
+
 _DISPATCH = {
     "play": _cmd_play,
     "download": _cmd_download,
@@ -1052,4 +1317,9 @@ _DISPATCH = {
     "history": _cmd_history,
     "lyrics": _cmd_lyrics,
     "rpc": _cmd_rpc,
+    "auto-next-v2": _cmd_auto_next_v2,
+    "like": _cmd_feedback,
+    "dislike": _cmd_feedback,
+    "rec-good": _cmd_feedback,
+    "rec-bad": _cmd_feedback,
 }
