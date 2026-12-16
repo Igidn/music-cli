@@ -7,6 +7,7 @@ Everything hermetic: synthetic vectors, tmp-path databases, a fake
 from __future__ import annotations
 
 import array
+import math
 import shutil
 import sqlite3
 import sys
@@ -21,8 +22,10 @@ import pytest
 from music_cli.auto_next_v2 import model as auto_next_v2_model
 from music_cli.auto_next_v2.engine import AutoNextV2Engine, backfill_embeddings
 from music_cli.auto_next_v2.rank import (
+    GENRE_MIN_REFERENCE,
     GENRE_MIN_SIMILARITY,
     GENRE_SIMILARITY_MARGIN,
+    GENRE_Z_THRESHOLD,
     SKIP_HALF_LIFE_SECONDS,
     FeedbackEvent,
     cosine,
@@ -83,9 +86,13 @@ class TestSameGenreIds:
         assert SKIP_HALF_LIFE_SECONDS == 7 * 24 * 3600.0
         assert GENRE_MIN_SIMILARITY == 0.55
         assert GENRE_SIMILARITY_MARGIN == 0.12
+        assert GENRE_Z_THRESHOLD == 0.5
+        assert GENRE_MIN_REFERENCE == 8
 
     def test_close_neighbours_kept_other_genre_filtered(self):
-        # top ~0.990 -> cutoff max(0.55, 0.870) keeps close/near only.
+        # Only four reference tracks (< GENRE_MIN_REFERENCE): the fixed
+        # margin applies, cutoff = 0.99 - 0.12 = 0.87, so close/near survive
+        # and orthogonal/opposite do not.
         result = same_genre_ids(
             self.EMBEDDINGS,
             "cur",
@@ -93,15 +100,26 @@ class TestSameGenreIds:
         )
         assert result == ["close", "near"]
 
+    def test_small_store_falls_back_to_margin(self):
+        # Fewer than GENRE_MIN_REFERENCE embedded tracks: no reliable spread
+        # to standardise against, so the fixed margin applies and both
+        # neighbours survive (a z-score over two values would drop "b").
+        embeddings = {
+            "cur": (1.0, 0.0),
+            "a": (0.6, math.sqrt(1 - 0.6**2)),  # cos 0.6
+            "b": (0.56, math.sqrt(1 - 0.56**2)),  # cos 0.56
+        }
+        assert same_genre_ids(embeddings, "cur", ["a", "b"]) == ["a", "b"]
+
     def test_current_itself_excluded_from_similarities_and_result(self):
         embeddings = {
             **self.EMBEDDINGS,
             "edge": (0.875, 0.48412),  # cos ~0.875 to cur
         }
         result = same_genre_ids(embeddings, "cur", ["cur", "edge", "near", "close"])
-        # Cur (cos 1.0) is excluded from the similarity max: with top=0.99
-        # the cutoff is ~0.87 so "edge" survives; counting cur would raise
-        # it to 0.88 and drop "edge". Cur itself is never returned either.
+        # Cur is never returned, and it is excluded from the reference
+        # distribution too: its 1.0 similarity would otherwise skew the
+        # mean/spread upward.
         assert result == ["edge", "near", "close"]
 
     def test_missing_current_returns_present_candidates_unchanged(self):
@@ -136,6 +154,29 @@ class TestSameGenreIds:
         }
         # top - margin = 0.28 would pass "weak"; the floor must not.
         assert same_genre_ids(embeddings, "cur", ["weak", "orthogonal"]) == []
+
+    def test_compressed_clap_like_similarities_still_separate_genres(self):
+        # Real CLAP audio cosines are compressed high: across a library,
+        # similarity to one track clusters around ~0.82 with sd ~0.07, so
+        # the old fixed margin (top - 0.12) let almost everything through.
+        def vector(cosine_to_current: float) -> tuple[float, float]:
+            return (
+                cosine_to_current,
+                math.sqrt(max(0.0, 1.0 - cosine_to_current**2)),
+            )
+
+        reference = (0.923, 0.9, 0.88, 0.85, 0.833, 0.81, 0.79, 0.77, 0.74, 0.7)
+        embeddings = {"cur": (1.0, 0.0)}
+        embeddings.update(
+            {f"ref{index}": vector(value) for index, value in enumerate(reference)}
+        )
+        embeddings["other_genre"] = vector(0.833)
+        embeddings["same_genre"] = vector(0.887)
+        # top - margin = 0.803 would keep both; the z-score cutoff (~0.85)
+        # keeps only the genuine neighbour.
+        assert same_genre_ids(embeddings, "cur", ["other_genre", "same_genre"]) == [
+            "same_genre"
+        ]
 
     def test_no_present_candidates(self):
         assert same_genre_ids(self.EMBEDDINGS, "cur", []) == []

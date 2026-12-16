@@ -39,11 +39,20 @@ COMPLETE_WEIGHT = 0.5
 COMPLETE_HALF_LIFE_SECONDS = 30 * 24 * 3600.0
 SKIP_HALF_LIFE_SECONDS = 7 * 24 * 3600.0
 
-# Label-free "same genre" neighbourhood (see same_genre_ids): candidates
-# within GENRE_SIMILARITY_MARGIN of the best cosine to the current track,
-# subject to an absolute GENRE_MIN_SIMILARITY floor.
+# Label-free "same genre" neighbourhood (see same_genre_ids). CLAP audio
+# cosines are compressed high (unrelated music still sits around 0.8), so a
+# fixed margin barely filters anything: a candidate must be
+# GENRE_Z_THRESHOLD standard deviations above the mean similarity of the
+# whole embedding store to the current track. GENRE_MIN_SIMILARITY stays as
+# an absolute floor and GENRE_SIMILARITY_MARGIN as the fallback cutoff when
+# the store is too small (or too uniform) to estimate a spread.
 GENRE_MIN_SIMILARITY = 0.55
 GENRE_SIMILARITY_MARGIN = 0.12
+GENRE_Z_THRESHOLD = 0.5
+# Below this many embedded tracks the mean/spread estimate is too noisy to
+# trust, so the fixed margin is used instead (early in a library's life the
+# store is tiny anyway).
+GENRE_MIN_REFERENCE = 8
 
 # Scoring knobs (spec decision 7).
 NEGATIVE_PENALTY = 0.5  # alpha: max cosine to a negative exemplar
@@ -133,6 +142,37 @@ def _unique_ids(video_ids: Iterable[str]) -> list[str]:
     return unique
 
 
+def _genre_cutoff(
+    embeddings: Mapping[str, Vector],
+    current_video_id: str,
+    current_vector: Vector,
+    similarities: Mapping[str, float],
+    margin: float,
+) -> float:
+    """Adaptive same-genre cutoff for one current track.
+
+    Distribution-relative because CLAP audio cosines are compressed high:
+    the cutoff is ``mean + GENRE_Z_THRESHOLD * sd`` of the similarities
+    from the current track to the whole embedding store. Falls back to
+    ``top - margin`` when the store cannot estimate a spread (fewer than
+    :data:`GENRE_MIN_REFERENCE` reference tracks, or every similarity
+    identical).
+    """
+    reference = [
+        cosine(current_vector, vector)
+        for video_id, vector in embeddings.items()
+        if video_id != current_video_id and vector
+    ]
+    if len(reference) >= GENRE_MIN_REFERENCE:
+        mean = sum(reference) / len(reference)
+        spread = math.sqrt(
+            sum((value - mean) ** 2 for value in reference) / len(reference)
+        )
+        if spread > 1e-9:
+            return mean + GENRE_Z_THRESHOLD * spread
+    return max(similarities.values()) - margin
+
+
 def same_genre_ids(
     embeddings: Mapping[str, Vector],
     current_video_id: str,
@@ -148,11 +188,11 @@ def same_genre_ids(
     embedding; the current track itself is never returned. When the
     current track has no embedding vector, gating is impossible, so the
     present candidates are returned unchanged (still de-duplicated and
-    order-stable). Otherwise the cutoff adapts to the best candidate:
-    ``max(min_similarity, top - margin)`` — the absolute floor keeps
-    unrelated tracks out when every similarity is low, while the margin
-    keeps the cluster around the closest neighbour when similarities are
-    high (real-world CLAP cosines cluster well above the floor).
+    order-stable). Otherwise the cutoff is distribution-relative:
+    ``max(min_similarity, mean + GENRE_Z_THRESHOLD * sd)`` over the
+    similarities from the current track to the whole embedding store (see
+    :func:`_genre_cutoff`) — with compressed CLAP cosines a fixed margin
+    barely filters, while a z-score keeps only the genuine neighbourhood.
     """
     present = [
         video_id for video_id in _unique_ids(candidate_ids) if embeddings.get(video_id)
@@ -167,7 +207,12 @@ def same_genre_ids(
         similarities[video_id] = cosine(current_vector, embeddings[video_id])
     if not similarities:
         return []
-    cutoff = max(min_similarity, max(similarities.values()) - margin)
+    cutoff = max(
+        min_similarity,
+        _genre_cutoff(
+            embeddings, current_video_id, current_vector, similarities, margin
+        ),
+    )
     return [
         video_id
         for video_id in present
