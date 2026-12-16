@@ -40,7 +40,9 @@ WINDOW_SECONDS = 10.0
 CHUNK_FRACTIONS = (0.25, 0.5, 0.75)
 #: Loaded weights are released after this much idle time (checked lazily on
 #: the daemon's status heartbeat; the next embedding simply reloads them).
-MODEL_IDLE_UNLOAD_SECONDS = 300.0
+#: Kept short: the ~600 MB of weights are not worth holding in RAM when a
+#: reload only costs seconds, so anything idle is evicted quickly.
+MODEL_IDLE_UNLOAD_SECONDS = 20.0
 
 # numpy is deliberately absent: nothing imports it directly, and
 # torch/transformers pull it in transitively.
