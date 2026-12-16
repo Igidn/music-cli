@@ -362,12 +362,39 @@ class TestCacheIntegration:
         assert healed.duration == 321.0
         assert extractor.resolved == ["abc"]
 
+        # The active stream is refreshed too: status/history must no longer
+        # report the placeholder id while the track is still playing.
+        assert client.current.title == "Stream abc"
+        assert client.current.artists == ["Stream Artist"]
+        assert client.current.duration == 321.0
+
         # A subsequent play returns the healed metadata, with no re-resolve.
         client.current = None
         replayed = client.play_result(make_result("abc"))
         assert replayed.title == "Stream abc"
         assert replayed.artists == ["Stream Artist"]
         assert extractor.resolved == ["abc"]
+
+    def test_placeholder_heal_does_not_clobber_a_newer_current_track(self, client):
+        seed_cache(client, title="abc")
+        extractor = BlockingExtractor()
+        client.extractor = extractor
+        try:
+            client.play_result(make_result("abc"))
+            assert extractor.started.wait(timeout=5)
+
+            # Playback moves on before the heal lands.
+            extractor.release.set()
+            replacement = StreamInfo(
+                video_id="xyz", title="New Track", stream_url="https://u"
+            )
+            client.current = replacement
+            wait_until(lambda: not heal_in_flight(client))
+        finally:
+            extractor.release.set()
+
+        assert client.current is replacement
+        assert client.current.title == "New Track"
 
     def test_prepare_playable_returns_immediately_and_heals_placeholder_in_background(
         self, client

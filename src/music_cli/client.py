@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -200,25 +201,63 @@ class MusicClient:
                 with lock:
                     failed.add(video_id)
                 return
+            resolved_artists = tuple(getattr(resolved, "artists", ()) or ())
+            resolved_duration = getattr(resolved, "duration", None)
+            if resolved_duration is None:
+                resolved_duration = cached.duration
             update = getattr(getattr(self, "cache", None), "update_meta", None)
             if callable(update):
-                resolved_duration = getattr(resolved, "duration", None)
                 update(
                     video_id,
                     title=resolved_title,
-                    artists=tuple(getattr(resolved, "artists", ()) or ()),
-                    duration=(
-                        resolved_duration
-                        if resolved_duration is not None
-                        else cached.duration
-                    ),
+                    artists=resolved_artists,
+                    duration=resolved_duration,
                 )
+            self._refresh_current_metadata(
+                video_id,
+                title=resolved_title,
+                artists=resolved_artists,
+                duration=resolved_duration,
+            )
         except Exception:  # noqa: BLE001 — enrichment is best-effort
             with lock:
                 failed.add(video_id)
         finally:
             with lock:
                 in_flight.discard(video_id)
+
+    def _refresh_current_metadata(
+        self,
+        video_id: str,
+        *,
+        title: str,
+        artists: tuple[str, ...],
+        duration: float | None,
+    ) -> None:
+        """Apply healed metadata to the active stream when it is the placeholder.
+
+        ``_cached_stream`` returns the placeholder ``StreamInfo`` immediately
+        so playback never waits on the network, while the heal runs on a
+        daemon thread. Once the real metadata arrives, ``status`` must stop
+        showing the video id for the track that is already playing. Only the
+        exact placeholder stream is replaced, so a heal that finishes after
+        playback moved on cannot clobber the new current track.
+        """
+        current = getattr(self, "current", None)
+        if current is None or current.video_id != video_id:
+            return
+        if current.title and current.title != video_id:
+            return
+        if duration is None:
+            duration = current.duration
+        replacement = replace(
+            current,
+            title=title,
+            artists=list(artists),
+            duration=duration,
+        )
+        if getattr(self, "current", None) is current:
+            self.current = replacement
 
     def _cached_stream(self, cached: CachedTrack) -> StreamInfo:
         """StreamInfo for a cache hit, healing placeholder metadata in background.
